@@ -58,6 +58,11 @@ uv tool install "specivo-ai-usage-reporter[keyring,zstd] @ git+https://github.co
    ai-usage doctor                # sources found, malformed lines, the server, last results
    ```
 
+`show-payload` stays offline and changes nothing: it prints, as JSON, the records the next `push`
+would send (new or changed buckets, then the queue), without the optional fields the server did not
+accept at the last push. `push` sends them, records what was sent and prints a summary. See
+[Send usage](docs/index.md#send-usage).
+
 `push` options:
 
 | Option | Meaning |
@@ -101,6 +106,18 @@ ai-usage schedule remove
 ```
 
 With cron instead: `*/30 * * * * ai-usage push >/dev/null 2>&1`.
+
+A tool that runs in a container keeps its logs there, and the container usually has no timer
+service. Install the reporter in the container, keep its config and state on a volume, and start it
+from the host's cron:
+
+```cron
+*/30 * * * * docker exec -u agent my-agent /usr/local/bin/ai-usage push >/dev/null 2>&1
+```
+
+Or bind-mount the container's data directory read-only to the host and point
+`[sources.<name>] roots` at it. See [Tools in a container](docs/index.md#tools-in-a-container) for
+what each way can and cannot see.
 
 ## Hermes Agent
 
@@ -187,10 +204,10 @@ first marked issue. Subagents count for the issue they marked, else for the one 
 on when they started. Only the tool name and the issue key are read from those calls. Claude Code,
 Codex, OpenCode 2 and Hermes transcripts show the calls; `agent_log_issues = false` turns it off.
 
-For Claude Code the reporter also measures how long the agent was active, from the timestamps of
-prompts, model answers and tool calls (never their content), and sends the seconds and the spans
-(start and end, to the second) with each record to servers that accept them (Specivo 0.16.0 or
-later). Waits for you, for background jobs and for subagents do not count; `active_time = false`
+For Claude Code, Codex and OpenCode 2 (and, coarsely, Gemini CLI) the reporter also measures how
+long the agent was active, from the timestamps of prompts, model answers and tool calls (never their
+content), and sends the seconds and the spans (start and end, to the second) with each record to
+servers that accept them (Specivo 0.16.0 or later). Waits for you, for background jobs and for subagents do not count; `active_time = false`
 turns it off. See [Active time](docs/index.md#active-time).
 
 ## Work activity

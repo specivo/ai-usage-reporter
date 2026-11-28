@@ -97,6 +97,19 @@ ai-usage push             # send new and changed usage
 ai-usage status           # what was sent, what waits for a retry, what was refused
 ```
 
+`show-payload` and `push` collect the same records. The difference is what happens next:
+
+| | `show-payload` | `push` |
+|---|---|---|
+| Contacts the server | No, it works offline | Yes |
+| Prints | The JSON batches a push would send now, then the work activity records; counts of what it skips go to stderr | A summary on stderr: records sent by status, unchanged since the last push, refused earlier, and the server's errors and warnings |
+| Changes the local state | No, it works on a copy | Yes: what was sent, the queue, the session hints |
+| Records | New or changed since the last push, then the queue; `--all` prints every collected record | The same, sent in batches of 500 |
+
+`show-payload` drops the optional fields (`route`, `billing_account` and the like) that the server
+did not accept at the last push, as `push` would. Before the first push it shows them all.
+`push --dry-run` prints the same records as `show-payload`.
+
 `push` only sends buckets whose totals or hints changed since the last push, so it is cheap to run
 often. After a crash or a lost connection, just run it again: Specivo replaces a bucket's totals,
 it never adds them up.
@@ -172,6 +185,37 @@ With cron instead:
 ```
 
 cron starts with a short `PATH`, so use the full path of `ai-usage` (`which ai-usage`).
+
+#### Tools in a container
+
+If an AI tool runs in a container, its logs are there too, and a container usually has no launchd,
+systemd or Task Scheduler for `schedule install`. You have two options:
+
+- **Run the reporter in the container and start it from the host.** Install it in the container
+  image (it needs only Python 3.11 or later). Keep its config and state directories on a volume, so
+  a new container does not send everything again: set `AI_USAGE_CONFIG_DIR` and
+  `AI_USAGE_STATE_DIR` in the container's own environment (`docker run -e` or `ENV` in the image),
+  where `docker exec` picks them up.
+  Run `ai-usage init` there once. Then, in the host's crontab:
+
+  ```cron
+  */30 * * * * docker exec -u agent my-agent /usr/local/bin/ai-usage push >/dev/null 2>&1
+  ```
+
+  `-u` names the user that owns the tool's logs and the reporter's config, and `my-agent` is the
+  container. Use the full path of `ai-usage` inside the container. A container has no keychain, so
+  `ai-usage init` keeps the API key in a file in the config directory (on the volume); or pass it
+  with `docker exec -e SPECIVO_API_KEY=...`. The tools' hooks (`ai-usage hooks install`) work inside
+  the container as well.
+- **Run the reporter on the host.** Bind-mount the container's data directory read-only to a
+  folder on the host, point the source at it with `[sources.<name>] roots = ["/path/on/host"]`, and
+  use `ai-usage schedule install` as usual. See [Hermes Agent](#hermes-agent) for an example. The
+  logs hold the container's paths, so from the host `cwd` cost rules, repository and commit hints
+  and Claude Code's per-folder settings do not work, and routes the `SessionStart` hook recorded in
+  the container stay there.
+
+To check either one, run the same command by hand once, then `ai-usage status` (with the same
+`docker exec` prefix for the first option).
 
 #### Checking a schedule by hand
 
@@ -669,8 +713,12 @@ or put a gateway rule with its `billing_account` before them.
 Records imported from ccusage have no route and no folder, so rules with `route` or `cwd` never
 match them.
 
-Without a rule, Specivo uses `subscription` when you have an AI subscription covering the tool,
-and `unknown` otherwise.
+When a record has no cost type (no rule set one and the tool did not either), Specivo takes the
+default cost type of the billing account the usage is paid through (a company gateway is usually
+`api`); an account without a default gives `unknown`. With no account, it uses `subscription` when
+you have an AI subscription covering the tool, and `unknown` otherwise. A cost type a rule sets always wins, also over a
+gateway account's default. So a tool-wide `cost_type = "subscription"` makes gateway usage look
+free.
 
 When a tool logs what each request cost (OpenCode does, and Hermes for OpenRouter, in US dollars;
 Hermes's own estimates are never sent), the bucket's sum is sent
