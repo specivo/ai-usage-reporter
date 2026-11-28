@@ -3,6 +3,34 @@
 Release notes of `specivo-ai-usage-reporter`. Install a release with
 `uv tool install git+https://github.com/specivo/ai-usage-reporter@vX.Y.Z` (or `pipx install`).
 
+## 0.9.0
+
+Work activity levels `names` and `commits`, for the repositories you opt in.
+
+- **`names`** adds, per work activity record: MCP server names (runs and seconds), command names
+  (runs and failures), edited files by repository-relative path (edits, lines added and removed;
+  at most 200), the number of edited files not named (`files_outside`), and a subagent's type.
+  A command name is the program's base name only when it is on a built-in list of common
+  developer tools or in `[activity] extra_commands`, else `other`; `git` adds a known verb
+  (`git commit`). Arguments, option values, environment assignments and script paths are never
+  sent. A path is named only when it lies inside the working directory's own repository (not in
+  a nested repository or an excluded directory), has no `..`, `:`, backslash or control
+  character, and no secret-looking name (`.env*`, `*.pem`, `*.key`, `id_*`, `*secret*` and the
+  like); every other edited file is only counted.
+- **`commits`** adds the commits you made in the session's time (main thread record): SHA, local
+  branch, commit time and the first line of the message (cleaned, at most 200 characters; a
+  subject or branch that looks like a credential is left out).
+- Set per repository pattern in `[activity.repos]` or globally in `[activity] level`; a session
+  whose repository is unknown never gets more than `counts`, a group spanning several
+  repositories takes the lowest level, and the level follows the repository the session is in
+  when it moves. Both levels need git. A `counts` record is unchanged.
+- Names are kept in the local parse cache only for sessions of repositories granted them; changing
+  the levels, `extra_commands` or `exclude_paths` parses the logs again and drops the old parses.
+- A server that takes fewer levels gets each record at the highest one it takes; `show-payload`
+  and `push --dry-run` show the records lowered the same way.
+- `ai-usage doctor` prints each repository pattern's level, warns about a pattern that grants more
+  than the global level, and counts the records per level.
+
 ## 0.8.0
 
 A local view of the measured time, and active time for OpenCode and Gemini CLI.
