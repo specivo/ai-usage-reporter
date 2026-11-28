@@ -111,12 +111,14 @@ SECRET_NAME_PATTERNS: tuple[str, ...] = (
     ".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
     "*.ovpn", "id_*", "*credential*", "*secret*", "*password*", "*passwd*", ".netrc", ".npmrc",
     ".pypirc", ".pgpass", ".htpasswd", ".git-credentials", "*.tfstate", "*.tfstate.*", "*.tfvars",
+    "token.json", "*token*.json", "service-account*", "*.p8", "*.ppk", "*.age", "*.gpg", "*.asc", "kubeconfig",
+    ".kube", ".ssh", ".gnupg", ".aws", ".docker", ".git",
 )  # fmt: skip
 MAX_PATH = 255
 MAX_SUBJECT = 200
 MAX_BRANCH = 255
 #: C0 and C1 control characters and bidirectional formatting characters (never sent).
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩‎‏؜]")
+_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\u061c\ufeff]")
 
 #: Values that look like they hold a credential: a commit subject or branch matching one is left out.
 _SECRET_VALUE = re.compile(
@@ -124,7 +126,8 @@ _SECRET_VALUE = re.compile(
     r"|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{10,}|rk_live_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{30,}|spv_[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r"|(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth)\s*[:=]\s*\S{4,}"
+    r"|(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key|auth|authorization)\w*\s*[:=]\s*\S{4,}"
+    r"|(?:password|passwd|pwd)\s+(?:is\s+)?\S{4,}|bearer\s+\S{8,}"
     r"|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@)",
     re.IGNORECASE,
 )
@@ -283,6 +286,13 @@ def looks_secret(text: str) -> bool:
         return True
     for run in _RANDOM_RUN.findall(text):
         if re.search(r"[A-Z]", run) and re.search(r"[a-z]", run) and re.search(r"[0-9]", run):
+            return True
+    # A long hex run that is not a commit SHA (40 or 64), or a long lower-case run with digits: a key.
+    for run in re.findall(r"[0-9a-fA-F]{32,}", text):
+        if len(run) not in (40, 64):
+            return True
+    for run in re.findall(r"[a-z0-9]{32,}", text):
+        if re.search(r"[0-9]", run) and re.search(r"[g-z]", run):
             return True
     return False
 

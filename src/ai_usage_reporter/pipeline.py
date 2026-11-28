@@ -219,6 +219,8 @@ def _read_sources(
     fingerprint, so events cached under other settings are parsed again.
     """
     version = adapter.parser_version + (f"|names:{detail.fingerprint}" if detail is not None else "")
+    if state is not None:
+        state.forget_other_name_detail(name, version)
     for src in sources:
         src.detail = detail
         try:
@@ -600,6 +602,7 @@ def build_activity(
             test_runs=(summary.test_runs, summary.test_failed),
             timeline=summary.timeline,
             on_behalf_of=config.on_behalf_of,
+            allowed_commands=allowed_commands(config.activity_extra_commands),
             **named,
         )
         try:
@@ -1101,6 +1104,16 @@ ACTIVITY_RETRY_ERRORS = frozenset({"usage_not_found", "internal_error"})
 ACTIVITY_SUPPORTED_META = "activity_supported"
 
 
+def activity_known_levels(state: State) -> list[str] | None:
+    """The levels the server took at the last push (``None``: not known)."""
+    raw = state.meta(ACTIVITY_SUPPORTED_META)
+    try:
+        levels = json.loads(raw).get("levels") if raw is not None else None
+    except (ValueError, AttributeError):
+        return None
+    return [str(level) for level in levels] if isinstance(levels, list) else None
+
+
 def activity_known_unsupported(state: State) -> bool:
     """Whether the last push found that the server takes no work activity."""
     raw = state.meta(ACTIVITY_SUPPORTED_META)
@@ -1212,6 +1225,10 @@ def deliver_activity(
             return summary
         info = getattr(sink, "activity_info", None)
         taken = getattr(info(), "levels", None) if callable(info) else None
+        if ledger is not None and taken is not None:
+            memo = {"url": getattr(sink, "url", None), "supported": True, "levels": list(taken)}
+            ledger.set_meta(ACTIVITY_SUPPORTED_META, json.dumps(memo))
+            ledger.commit()
         wires = [within_levels(r, taken).to_wire() for r in records]
         if ledger is None:
             to_send = wires

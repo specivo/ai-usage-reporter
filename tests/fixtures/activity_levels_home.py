@@ -37,6 +37,7 @@ CANARY_URL = "canary-url-6b1f.example.com"
 CANARY_SCRIPT = "canary-script-3e8d"
 CANARY_OUTSIDE = "CANARY-OUTSIDE-90c4"
 CANARY_SECRET_FILE = "CANARY-SECRETFILE-1a7e"
+CANARY_BODY = "CANARY-BODY-4b8c"
 NEVER = (
     CANARY_PROMPT,
     CANARY_OUTPUT,
@@ -49,6 +50,7 @@ NEVER = (
     CANARY_SCRIPT,
     CANARY_OUTSIDE,
     CANARY_SECRET_FILE,
+    CANARY_BODY,
 )
 PATH_CANARY = "CANARY-REPOFILE-5d2b"
 SUBJECT_CANARY = "CANARY-SUBJECT-c7a3"
@@ -64,6 +66,7 @@ SHA_2 = "2" * 40
 SHA_3 = "3" * 40
 SHA_4 = "4" * 40
 SHA_5 = "5" * 64
+SHA_6 = "6" * 40
 
 
 class RepoSession(Session):
@@ -206,7 +209,8 @@ def commit_log_lines() -> str:
         (SHA_5, "refs/heads/main", "2026-11-05T10:01:20Z", "rotate token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
         ("not-a-sha", "refs/heads/main", "2026-11-05T10:01:30Z", "dropped"),
     ]
-    return "".join("\x1f".join(row) + "\n" for row in rows)
+    rows.append((SHA_6, "refs/heads/main", "2026-11-05T10:01:40Z", f"Fix login\nthe {CANARY_BODY} is in the body"))
+    return "".join("\x1f".join(row) + "\x1e\n" for row in rows)
 
 
 class FakeGit:

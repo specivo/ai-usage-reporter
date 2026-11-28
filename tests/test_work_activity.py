@@ -199,7 +199,9 @@ def test_the_record_has_exactly_the_fields_of_the_levels_it_builds() -> None:
         name for name, prop in schema["properties"].items() if "Level commits" in prop.get("description", "")
     }
     assert commits_level == {"commits"}
-    assert {f.name for f in fields(ActivityRecord)} == counts_level | any_level | names_level | commits_level
+    # allowed_commands is the serializer's allow-list, never sent.
+    sent = {f.name for f in fields(ActivityRecord)} - {"allowed_commands"}
+    assert sent == counts_level | any_level | names_level | commits_level
 
 
 def test_recommended_activity_key() -> None:

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -35,6 +35,7 @@ from ai_usage_reporter.activity_names import (
     AGENT_TYPE,
     COMMAND_NAME,
     GIT_VERBS,
+    KNOWN_COMMANDS,
     OTHER,
     SLUG,
     clean_subject,
@@ -147,6 +148,9 @@ class ActivityRecord:
     agent_type: str | None = None
     #: Level ``commits``.
     commits: tuple[CommitDetail, ...] | None = None
+    #: Not a contract field: the command names this record may send (the built-in list and the person's
+    #: ``extra_commands``); the serializer sends any other name as ``other``.
+    allowed_commands: frozenset[str] = field(default=KNOWN_COMMANDS, repr=False, compare=False)
 
     def to_wire(self, now: datetime | None = None) -> dict[str, Any]:
         return to_wire(self, now)
@@ -263,12 +267,14 @@ def _limited(entries: dict[str, list[int]], limit: int) -> list[tuple[str, list[
     return sorted(kept, key=lambda item: (-item[1][0], item[0]))
 
 
-def _command(name: object) -> str:
+def _command(name: object, allowed: frozenset[str]) -> str:
     """*name* when it is an allowed command name (``git`` with an allowed verb), else ``other``."""
     if not isinstance(name, str):
         return OTHER
     program, _, verb = name.partition(" ")
-    if not COMMAND_NAME.match(program) or (verb and (program != "git" or verb not in GIT_VERBS)):
+    if program not in allowed or not COMMAND_NAME.match(program):
+        return OTHER
+    if verb and (program != "git" or verb not in GIT_VERBS):
         return OTHER
     return name
 
@@ -283,7 +289,7 @@ def _names(record: ActivityRecord) -> dict[str, Any]:
     for command, runs, failed in record.commands or ():
         if _count(failed, "failed") > _count(runs, "count"):
             raise ActivityRecordError("commands.failed is more than commands.count")
-        _merge(commands, _command(command), (runs, failed))
+        _merge(commands, _command(command, record.allowed_commands), (runs, failed))
     files: dict[str, list[int]] = {}
     outside = _count(record.files_outside or 0, "files_outside")
     for path, edits, added, removed in record.files or ():
@@ -303,7 +309,8 @@ def _names(record: ActivityRecord) -> dict[str, Any]:
         "files_outside": min(MAX_COUNT, outside),
     }
     if record.agent_type is not None:
-        out["agent_type"] = record.agent_type if AGENT_TYPE.match(record.agent_type) else OTHER
+        agent_type = record.agent_type
+        out["agent_type"] = agent_type if isinstance(agent_type, str) and AGENT_TYPE.match(agent_type) else OTHER
     return out
 
 

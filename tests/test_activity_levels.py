@@ -7,6 +7,7 @@ import io
 import json
 import os
 import zlib
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -389,6 +390,7 @@ def test_claude_code_at_commits(claude_home: Path, repo: Path) -> None:
         {"sha": fx.SHA_3, "branch": "main", "subject": "x" * 200, "committed_at": "2026-11-05T10:01:00Z"},
         {"sha": fx.SHA_4, "branch": "main", "committed_at": "2026-11-05T10:01:10Z"},
         {"sha": fx.SHA_5, "branch": "main", "committed_at": "2026-11-05T10:01:20Z"},
+        {"sha": fx.SHA_6, "branch": "main", "subject": "Fix login", "committed_at": "2026-11-05T10:01:40Z"},
     ]  # fmt: skip
 
 
@@ -461,6 +463,10 @@ def test_changing_the_level_reparses_and_drops_kept_names(claude_home: Path, rep
         assert named.reports["claude-code"].parsed == 2  # parsed again for the new level
         assert any(r.files for r in named.activity)
         assert fx.PATH_CANARY in _state_text(state)  # the parse cache keeps the allowed names
+        # A run that reads no file of the adapter (another source selected) still drops the old parses.
+        state.forget_other_name_detail("claude-code", "claude-code/5")
+        assert fx.PATH_CANARY not in _state_text(state)
+        _collect(claude_home, ClaudeCodeAdapter(), _level("names"), fx.FakeGit(repo), state)
         again = _collect(claude_home, ClaudeCodeAdapter(), Config(), fx.FakeGit(repo), state)
         assert again.reports["claude-code"].parsed == 2
         assert fx.PATH_CANARY not in _state_text(state)
@@ -487,6 +493,7 @@ def _state_text(state: State) -> str:
 def test_canaries_at_every_level(tmp_path: Path, repo: Path, level: str) -> None:
     home = fx.build_codex(fx.build_claude(tmp_path / "home", repo), repo)
     raw = "".join(p.read_text("utf-8", errors="replace") for p in home.rglob("*") if p.is_file())
+    raw += fx.commit_log_lines()  # what git answers (a commit body)
     for canary in (*fx.NEVER, fx.PATH_CANARY):
         assert canary in raw, f"canary {canary!r} is not planted"
     config = _level(level)
@@ -633,3 +640,39 @@ def test_a_claude_session_moving_into_an_off_repository_names_nothing_there(tmp_
     wires = [r.to_wire(now=NOW) for r in _collect(home, ClaudeCodeAdapter(), config, git).activity]
     text = json.dumps(wires)
     assert fx.CANARY_OUTSIDE not in text and '"make"' not in text
+
+
+def test_review_findings_on_secrets_and_names() -> None:
+    for text in (
+        "password is hunter2",
+        "use pass: hunter2",
+        "DB_PASS=hunter2x",
+        "Authorization: Bearer abcdefgh12345",
+        "add api key d41d8cd98f00b204e9800998ecf8427e",
+    ):
+        assert clean_subject(text) is None, text
+    assert clean_subject(f"revert {'ab' * 20}") is not None
+    for path in ("token.json", "keys/service-account-prod.json", "AuthKey.p8", "kubeconfig", ".ssh/authorized_keys",
+                 ".git/config", "a\u200bb.py", "a\u2028b.py"):  # fmt: skip
+        assert safe_relative_path(path) is None, path
+    # The serializer sends only allowed command names, whatever the record object holds.
+    wire = _record("names", commands=(("acme-client-deploy", 1, 0), ("pytest", 1, 0))).to_wire(now=NOW)
+    assert {c["name"] for c in wire["commands"]} == {"other", "pytest"}
+    extra = replace(
+        _record("names", commands=(("mytool", 1, 0),)), allowed_commands=allowed_commands(["mytool"])
+    ).to_wire(now=NOW)
+    assert extra["commands"] == [{"name": "mytool", "count": 1, "failed": 0}]
+    assert _record("names", agent_type=5).to_wire(now=NOW)["agent_type"] == "other"
+
+
+def test_the_preview_lowers_records_like_a_push() -> None:
+    from ai_usage_reporter.pipeline import ACTIVITY_SUPPORTED_META, activity_known_levels
+
+    with State.in_memory() as state:
+        assert activity_known_levels(state) is None
+        state.set_meta(ACTIVITY_SUPPORTED_META, json.dumps({"supported": True, "levels": ["counts"]}))
+        assert activity_known_levels(state) == ["counts"]
+        record = _record("commits", **NAMES_VALUES)
+        assert within_levels(record, activity_known_levels(state)).to_wire(now=NOW) == _record("counts").to_wire(
+            now=NOW
+        )

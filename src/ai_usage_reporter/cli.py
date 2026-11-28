@@ -55,6 +55,7 @@ from ai_usage_reporter.pipeline import (
     Collected,
     DeliverySummary,
     Selection,
+    activity_known_levels,
     activity_known_unsupported,
     anchor_sent,
     collect,
@@ -64,6 +65,7 @@ from ai_usage_reporter.pipeline import (
     native_sources,
     select_activity,
     select_to_send,
+    within_levels,
 )
 from ai_usage_reporter.schedule import KINDS, ScheduleContext, ScheduleError, default_kind
 from ai_usage_reporter.sinks import Sink, SinkContext, make_batch, plugin_sinks
@@ -395,7 +397,9 @@ def _would_send_activity(
     collected: Collected, state: State, usage_wires: Sequence[dict[str, Any]], *, everything: bool
 ) -> tuple[list[dict[str, Any]], ActivityDelivery]:
     """The activity records a push would send now, assuming the usage records it sends are accepted."""
-    wires = [r.to_wire() for r in collected.activity]
+    # As a push does: each record at the highest level the server took at the last push.
+    taken = activity_known_levels(state)
+    wires = [within_levels(r, taken).to_wire() for r in collected.activity]
     summary = ActivityDelivery(records=len(wires))
     if not everything and wires and activity_known_unsupported(state):
         summary.supported = False

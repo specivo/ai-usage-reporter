@@ -195,17 +195,20 @@ class GitInfo:
         Each commit's branch is the local branch it was reached from (``--source``); a commit reached only
         from another ref (a tag, a remote, the stash) has none. The subject is the first line.
         """
-        out = self._log(cwd, start, end, "%H%x1f%S%x1f%cI%x1f%s", "--source")
+        # %B is the raw message: only its first line is the subject (%s would join a first paragraph that
+        # runs over several lines, body text included). Records end with \x1e, fields with \x1f.
+        out = self._log(cwd, start, end, "%H%x1f%S%x1f%cI%x1f%B%x1e", "--source")
         if not out:
             return ()
         found: dict[str, CommitDetail] = {}
-        for line in out.splitlines():
-            parts = line.split("\x1f", 3)
+        for entry in out.split("\x1e"):
+            parts = entry.lstrip("\n").split("\x1f", 3)
             if len(parts) != 4 or not _SHA.match(parts[0]) or parts[0].lower() in found:
                 continue
             sha = parts[0].lower()
+            first_line = parts[3].split("\n", 1)[0]
             found[sha] = CommitDetail(
-                sha=sha, branch=clean_branch(parts[1]), committed_at=_iso(parts[2]), subject=clean_subject(parts[3])
+                sha=sha, branch=clean_branch(parts[1]), committed_at=_iso(parts[2]), subject=clean_subject(first_line)
             )
         return tuple(sorted(found.values(), key=lambda c: (c.committed_at or "", c.sha)))
 
