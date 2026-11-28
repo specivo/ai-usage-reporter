@@ -388,6 +388,8 @@ class CodexAdapter:
         child_start: datetime | None = None
         detail = src.detail
         agent_type: str | None = None
+        #: The logged repository URL as far as it describes the current cwd: forgotten when the cwd changes.
+        detail_repo: str | None = None
         for line in iter_json_lines(src.path, src.stats):
             kind = line.get("type")
             payload = line.get("payload")
@@ -419,17 +421,21 @@ class CodexAdapter:
                         history_start = start
                 else:
                     session = own
-                cwd = get_str(payload, "cwd") or cwd
+                new_cwd = get_str(payload, "cwd") or cwd
+                if new_cwd != cwd:
+                    detail_repo = None
+                cwd = new_cwd
                 version = get_str(payload, "cli_version") or version
                 route = get_str(payload, "model_provider") or route
                 git = get_dict(payload, "git")
                 branch = get_str(git, "branch") or branch
                 repo_url = get_str(git, "repository_url") or repo_url
+                detail_repo = get_str(git, "repository_url") or detail_repo
                 continue
             if payload.get("type") in ("function_call", "mcp_tool_call_end", "item_completed"):
                 if kind == "event_msg" and payload.get("type") == "item_completed":
                     has_items = True
-                    keep = detail if detail is not None and detail.allows(cwd, repo_url) else None
+                    keep = detail if detail is not None and detail.allows(cwd, detail_repo) else None
                     thread_events.extend(self._item_events(line, payload, session, child, keep, cwd, agent_type))
                 for issue, marked_at in self._marks(line, payload, marked, creating):
                     yield UsageEvent(
@@ -446,7 +452,10 @@ class CodexAdapter:
                 continue
             if kind == "turn_context":
                 model = get_str(payload, "model") or model
-                cwd = get_str(payload, "cwd") or cwd
+                new_cwd = get_str(payload, "cwd") or cwd
+                if new_cwd != cwd:
+                    detail_repo = None
+                cwd = new_cwd
                 continue
             if kind != "event_msg":
                 continue

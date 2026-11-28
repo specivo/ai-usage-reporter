@@ -270,16 +270,25 @@ def name_detail(config: Config, git: GitInfo | None, excluded: Sequence[str]) ->
     decided: dict[tuple[str | None, str | None], bool] = {}
 
     def allows(cwd: str | None, repo_url: str | None) -> bool:
+        # Paths are resolved against the repository of cwd, so that repository decides: its own remote must
+        # be known and allow names, and a logged repository URL (which may name where the session started)
+        # must allow names too; the lower of the two wins.
         key = (cwd, repo_url)
         if key not in decided:
             if not cwd or _excluded(cwd, excluded):
                 decided[key] = False
             else:
-                repo = normalise_repo(repo_url) or git.repo_hint(cwd)
-                decided[key] = repo is not None and reaches(config.activity_sent_level(repo), NAMES)
+                repos = [git.repo_hint(cwd)]
+                logged = normalise_repo(repo_url)
+                if logged is not None:
+                    repos.append(logged)
+                decided[key] = all(
+                    repo is not None and reaches(config.activity_sent_level(repo), NAMES) for repo in repos
+                )
         return decided[key]
 
     commands = allowed_commands(config.activity_extra_commands)
+    real_excluded = [os.path.normcase(os.path.realpath(p)) for p in excluded]
     settings = [
         NAME_DETAIL_VERSION,
         config.activity_level,
@@ -288,7 +297,12 @@ def name_detail(config: Config, git: GitInfo | None, excluded: Sequence[str]) ->
         sorted(excluded),
     ]
     fingerprint = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
-    return NameDetail(commands=commands, allows=allows, paths=PathResolver(git.toplevel), fingerprint=fingerprint)
+    return NameDetail(
+        commands=commands,
+        allows=allows,
+        paths=PathResolver(git.toplevel, lambda path: _excluded(path, excluded) or _excluded(path, real_excluded)),
+        fingerprint=fingerprint,
+    )
 
 
 def native_sources(config: Config, registry: Registry) -> tuple[str, ...]:

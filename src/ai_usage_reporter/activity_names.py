@@ -213,18 +213,42 @@ class PathResolver:
     """Repository-relative paths of edited files, from the git top level of each working directory.
 
     *toplevel* gives the top level of the repository a working directory is in (``None``: not in one);
-    it is asked once per working directory.
+    it is asked once per working directory. *excluded* says whether a (resolved) path lies in an
+    ``exclude_paths`` directory. A file is named only when it belongs to the very repository of the
+    working directory: no directory between the file and the top level may hold a ``.git`` entry (a
+    submodule, a nested clone or worktree is another repository, whose level was not checked), and the
+    resolved file must not be excluded.
     """
 
-    def __init__(self, toplevel: Callable[[str], str | None]) -> None:
+    def __init__(self, toplevel: Callable[[str], str | None], excluded: Callable[[str], bool] | None = None) -> None:
         self._toplevel = toplevel
+        self._excluded = excluded or (lambda path: False)
         self._tops: dict[str, str | None] = {}
+        self._nested: dict[str, bool] = {}
 
     def top(self, cwd: str) -> str | None:
         if cwd not in self._tops:
             found = self._toplevel(cwd)
             self._tops[cwd] = os.path.realpath(found) if found else None
         return self._tops[cwd]
+
+    def _in_nested_repository(self, real: str, top: str) -> bool:
+        """Whether a directory between *real* (excluded) and *top* (excluded) is another repository."""
+        directory = os.path.dirname(real)
+        checked: list[str] = []
+        nested = False
+        while directory != top and directory.startswith(top + os.sep):
+            if directory in self._nested:
+                nested = self._nested[directory]
+                break
+            checked.append(directory)
+            if os.path.lexists(os.path.join(directory, ".git")):
+                nested = True
+                break
+            directory = os.path.dirname(directory)
+        for seen in checked:
+            self._nested[seen] = nested
+        return nested
 
     def relative(self, cwd: str | None, path: object) -> str | None:
         """The path to name *path* by, relative to the repository of *cwd*; ``None``: count it, do not name it."""
@@ -236,7 +260,7 @@ class PathResolver:
         if top is None:
             return None
         full = path if os.path.isabs(path) else os.path.join(cwd, path)
-        real = os.path.realpath(os.path.normpath(full))
+        real = os.path.realpath(full)
         try:
             if os.path.commonpath([real, top]) != top:
                 return None
@@ -244,6 +268,8 @@ class PathResolver:
             return None
         relative = os.path.relpath(real, top)
         if relative == "." or relative.startswith(".." + os.sep) or relative == "..":
+            return None
+        if self._excluded(real) or self._in_nested_repository(real, top):
             return None
         return safe_relative_path(relative.replace(os.sep, "/"))
 

@@ -212,23 +212,36 @@ def commit_log_lines() -> str:
 class FakeGit:
     """Answers the read-only git commands the reporter runs, for *repo* only (no git process runs)."""
 
-    def __init__(self, repo: Path, *, remote: str | None = REMOTE) -> None:
+    def __init__(self, repo: Path, *, remote: str | None = REMOTE, others: dict[Path, str] | None = None) -> None:
         self.repo = repo
         self.remote = remote
+        #: Further repositories (path -> remote URL), for sessions that move between repositories.
+        self.others = others or {}
         self.calls: list[list[str]] = []
 
+    def _top(self, cwd: str) -> tuple[Path, str | None] | None:
+        real = os.path.realpath(cwd)
+        candidates = [(self.repo, self.remote), *self.others.items()]
+        # The innermost repository containing cwd.
+        for path, remote in sorted(candidates, key=lambda item: -len(str(item[0]))):
+            top = os.path.realpath(path)
+            if real == top or real.startswith(top + os.sep):
+                return path, remote
+        return None
+
     def inside(self, cwd: str) -> bool:
-        real, top = os.path.realpath(cwd), os.path.realpath(self.repo)
-        return real == top or real.startswith(top + os.sep)
+        return self._top(cwd) is not None
 
     def __call__(self, args: Sequence[str], cwd: str) -> str | None:
         self.calls.append(list(args))
-        if not self.inside(cwd):
+        found = self._top(cwd)
+        if found is None:
             return None
+        top, remote = found
         if list(args[:2]) == ["remote", "get-url"]:
-            return f"{self.remote}\n" if self.remote else None
+            return f"{remote}\n" if remote else None
         if list(args[:2]) == ["rev-parse", "--show-toplevel"]:
-            return f"{os.path.realpath(self.repo)}\n"
+            return f"{os.path.realpath(top)}\n"
         if list(args[:2]) == ["config", "user.email"]:
             return f"{EMAIL}\n"
         if args and args[0] == "log":

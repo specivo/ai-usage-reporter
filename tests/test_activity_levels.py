@@ -56,6 +56,7 @@ from ai_usage_reporter.work_activity import (
     summarise_names,
 )
 from tests.fixtures import activity_levels_home as fx
+from tests.fixtures.work_activity_home import _edit
 
 ALLOWED = allowed_commands()
 NOW = datetime(2026, 11, 7, tzinfo=UTC)
@@ -556,3 +557,79 @@ def test_doctor_prints_each_patterns_level_and_warns_about_more_than_global(
     assert "repositories github.com/client/*: off\n" in out
     assert "extra command names: mytool" in out
     assert "levels names and commits need git" in out
+
+
+# -- other repositories inside or after an allowed one ----------------------------------------------------
+
+
+def test_a_nested_repository_inside_an_allowed_one_is_never_named(repo: Path) -> None:
+    nested = repo / "vendor" / "client-lib"
+    (nested / "src").mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: ../../.git/modules/client-lib\n", encoding="utf-8")  # a submodule
+    clone = repo / "third_party" / "other"
+    (clone / ".git").mkdir(parents=True)  # a nested clone
+    paths = _resolver(repo)
+    assert paths.relative(str(repo), str(nested / "src" / "secret_plan.py")) is None
+    assert paths.relative(str(repo), str(nested / "README.md")) is None
+    assert paths.relative(str(repo), str(clone / "x.py")) is None
+    assert paths.relative(str(repo), str(repo / "vendor" / "own.py")) == "vendor/own.py"
+
+
+def test_an_excluded_directory_inside_an_allowed_repository_is_never_named(claude_home: Path, repo: Path) -> None:
+    config = parse_config({"exclude_paths": [str(repo / "docs")], "activity": {"level": "names"}})
+    wires = _by_kind(_collect(claude_home, ClaudeCodeAdapter(), config, fx.FakeGit(repo)))
+    assert [f["path"] for f in wires["main"]["files"]] == [f"src/{fx.PATH_CANARY}.py"]
+    assert wires["main"]["files_outside"] == 6
+    resolver = PathResolver(GitInfo(runner=fx.FakeGit(repo)).toplevel, lambda path: path.startswith(str(repo / "src")))
+    assert resolver.relative(str(repo), "src/a.py") is None and resolver.relative(str(repo), "docs/a.md") == "docs/a.md"
+
+
+def _second_repo(repo: Path) -> Path:
+    other = repo.parent / "client"
+    (other / "src").mkdir(parents=True)
+    return other
+
+
+def test_a_codex_session_moving_into_an_off_repository_names_nothing_there(tmp_path: Path, repo: Path) -> None:
+    other = _second_repo(repo)
+    rollout = fx.codex_rollout(repo)
+    # The session moves into the client's repository and edits a file there; the logged URL stays the first one.
+    rollout.lines.append(
+        {"timestamp": "2026-11-05T14:01:13.000Z", "type": "turn_context", "ordinal": len(rollout.lines),
+         "payload": {"cwd": str(other), "model": rollout.model}}
+    )  # fmt: skip
+    rollout.prompt("14:02:00")
+    changes = {str(other / "src" / f"{fx.CANARY_OUTSIDE}.py"): {"type": "update", "unified_diff": "@@\n+x\n"}}
+    rollout.item("14:02:10", "14:02:11", "FileChange", changes=changes, status="completed")
+    rollout.command("14:02:20", "14:02:21", command=["make", "deploy"], parsed_cmd=[{"type": "unknown"}])
+    rollout.reasoning("14:02:21", "14:02:30").usage("14:02:31").end("14:02:32")
+    home = tmp_path / "home"
+    rollout.write(home)
+    git = fx.FakeGit(repo, others={other: "https://github.com/client/app.git"})
+    config = _level("names", **{"github.com/client/*": "off"})
+    wires = [r.to_wire(now=NOW) for r in _collect(home, CodexAdapter(), config, git).activity]
+    text = json.dumps(wires)
+    assert fx.CANARY_OUTSIDE not in text and '"make"' not in text
+    assert any(f["path"] == f"src/{fx.PATH_CANARY}-codex.py" for w in wires for f in w.get("files", []))
+
+
+def test_a_claude_session_moving_into_an_off_repository_names_nothing_there(tmp_path: Path, repo: Path) -> None:
+    other = _second_repo(repo)
+    main = fx.RepoSession(fx.SESSION, str(repo))
+    main.prompt("2026-11-05T10:00:00.000Z", origin="human")
+    main.answer("2026-11-05T10:00:05.000Z", tool="Bash", call="a", arguments={"command": "pytest"})
+    main.tool_result("2026-11-05T10:00:06.000Z", "a")
+    main.cwd = str(other)
+    path = str(other / "src" / f"{fx.CANARY_OUTSIDE}.py")
+    main.answer("2026-11-05T10:00:10.000Z", tool="Edit", call="b", arguments={"file_path": path})
+    main.tool_result("2026-11-05T10:00:11.000Z", "b", result=_edit(path, ["+x"]))
+    main.answer("2026-11-05T10:00:15.000Z", tool="Bash", call="c", arguments={"command": "make deploy"})
+    main.tool_result("2026-11-05T10:00:16.000Z", "c")
+    main.answer("2026-11-05T10:00:20.000Z")
+    home = tmp_path / "home"
+    main.write(home)
+    git = fx.FakeGit(repo, others={other: "https://github.com/client/app.git"})
+    config = _level("names", **{"github.com/client/*": "off"})
+    wires = [r.to_wire(now=NOW) for r in _collect(home, ClaudeCodeAdapter(), config, git).activity]
+    text = json.dumps(wires)
+    assert fx.CANARY_OUTSIDE not in text and '"make"' not in text
