@@ -175,6 +175,8 @@ def test_paths_inside_the_repository_are_relative(repo: Path) -> None:
     ],
 )
 def test_paths_that_are_never_named(repo: Path, path: str) -> None:
+    if "\\" in path and os.sep == "\\":
+        pytest.skip("on Windows a backslash separates directories: src\\a.py is the file src/a.py")
     assert _resolver(repo).relative(str(repo), path) is None
 
 
