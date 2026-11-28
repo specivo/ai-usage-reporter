@@ -353,6 +353,19 @@ class State:
         self.db.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in gone])
         return len(gone)
 
+    def forget_other_name_detail(self, adapter: str, version: str) -> int:
+        """Drop cached parses of *adapter* that kept ``names`` detail under other settings than *version*.
+
+        A parse cached while a repository was granted level ``names`` holds allow-listed names; once the
+        settings change it is dropped (and parsed again when its file is next read), so no names a later
+        config would not send stay in the cache.
+        """
+        cursor = self.db.execute(
+            "DELETE FROM files WHERE adapter = ? AND parser_version LIKE '%|names:%' AND parser_version != ?",
+            (adapter, version),
+        )
+        return cursor.rowcount
+
     def file_stats(self) -> dict[str, dict[str, int]]:
         out: dict[str, dict[str, int]] = {}
         for row in self.db.execute(

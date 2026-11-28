@@ -193,9 +193,15 @@ def test_the_record_has_exactly_the_fields_of_the_levels_it_builds() -> None:
         name for name, prop in schema["properties"].items() if "Level counts" in prop.get("description", "")
     }
     any_level = set(schema["required"]) | {"on_behalf_of"}
-    assert {f.name for f in fields(ActivityRecord)} == counts_level | any_level
-    higher = {name for name, prop in schema["properties"].items() if "Level names" in prop.get("description", "")}
-    assert higher == {"mcp_servers", "commands", "files", "files_outside", "agent_type"}
+    names_level = {name for name, prop in schema["properties"].items() if "Level names" in prop.get("description", "")}
+    assert names_level == {"mcp_servers", "commands", "files", "files_outside", "agent_type"}
+    commits_level = {
+        name for name, prop in schema["properties"].items() if "Level commits" in prop.get("description", "")
+    }
+    assert commits_level == {"commits"}
+    # allowed_commands is the serializer's allow-list, never sent.
+    sent = {f.name for f in fields(ActivityRecord)} - {"allowed_commands"}
+    assert sent == counts_level | any_level | names_level | commits_level
 
 
 def test_recommended_activity_key() -> None:
@@ -238,7 +244,7 @@ def test_to_wire_refuses_what_does_not_fit() -> None:
     with pytest.raises(ActivityRecordError):
         ActivityRecord("k", "u", "codex", "s-1", date(2026, 11, 5), thread="a/path").to_wire()
     with pytest.raises(ActivityRecordError):
-        ActivityRecord("k", "u", "codex", "s-1", date(2026, 11, 5), level="names").to_wire()
+        ActivityRecord("k", "u", "codex", "s-1", date(2026, 11, 5), level="all").to_wire()
     # Segments that break the contract's rules are left out; the rest go.
     day = datetime(2026, 11, 5, tzinfo=UTC).timestamp()
     timeline = (
@@ -436,8 +442,7 @@ def test_config_levels() -> None:
     assert parse_config({"activity": {"level": "names", "repos": {"x/*": "commits"}}}).activity_level_for(None) == (
         "counts"
     )
-    # Higher configured levels send counts (not built yet).
-    assert config.activity_sent_level("github.com/other/app") == "counts"
+    assert config.activity_sent_level("github.com/other/app") == "names"
     assert parse_config({"activity": {"level": "off"}}).activity_sent_level(None) == "off"
     assert Config().activity_sent_level(None) == "counts"
     for bad in ({"activity": {"level": "all"}}, {"activity": {"repos": {"x": "loud"}}}, {"activity": {"x": 1}}):
@@ -460,8 +465,11 @@ def test_level_off_globally_or_for_the_repository(tmp_path: Path) -> None:
     assert not _collect(home, CodexAdapter(), repo_off).activity
     other_off = parse_config({"activity": {"repos": {"github.com/client/*": "off"}}})
     assert _collect(home, CodexAdapter(), other_off).activity
-    names = parse_config({"activity": {"level": "commits"}})
-    assert {r.level for r in _collect(home, CodexAdapter(), names).activity} == {"counts"}
+    commits = parse_config({"activity": {"level": "commits"}})
+    records = _collect(home, CodexAdapter(), commits).activity
+    assert {r.level for r in records} == {"commits"}
+    # Without git nothing of the names level was kept, and no commit was read.
+    assert all(not r.commands and not r.files and not r.mcp_servers and not r.commits for r in records)
 
 
 # -- delivery -----------------------------------------------------------------------------------------
@@ -712,7 +720,7 @@ def test_level_off_prints_and_sends_no_activity(
     assert server.usage_posts and not server.activity_posts
     assert cli.main(["doctor", "--offline"]) == 0
     out, _ = capsys.readouterr()
-    assert "work activity: level off" in out and "codex: 0 records at counts, 1 left out (level off)" in out
+    assert "work activity: level off" in out and "codex: 0 records, 1 left out (level off)" in out
 
 
 def test_doctor_shows_levels_and_the_server(
@@ -728,11 +736,11 @@ def test_doctor_shows_levels_and_the_server(
     cli.main(["doctor"])
     out, _ = capsys.readouterr()
     assert "work activity: level names" in out and "repositories github.com/acme/*: off" in out
-    assert "level names is not built yet" in out and "git enrichment is off" in out
+    assert "not built yet" not in out and "git enrichment is off" in out
     # Codex logs its repository (held off by the pattern); Claude Code's is unknown here, so the "off" pattern
     # holds it back too.
     assert "sessions without a known repository: off" in out
-    assert "claude-code: 0 records at counts, 3 left out" in out and "codex: 0 records at counts, 1 left out" in out
+    assert "claude-code: 0 records, 3 left out" in out and "codex: 0 records, 1 left out" in out
     assert f"work activity: takes {ACTIVITY_SCHEMA}" in out and not server.activity_posts
     server.activity = False
     cli.main(["doctor"])

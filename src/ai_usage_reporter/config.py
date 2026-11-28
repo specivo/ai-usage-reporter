@@ -29,6 +29,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path, PurePath
 from typing import Any
 
+from ai_usage_reporter.activity_names import COMMAND_NAME
 from ai_usage_reporter.activity_record import BUILT_LEVEL, COUNTS, DEFAULT_LEVEL, LEVELS, lowest_level
 from ai_usage_reporter.record import BILLING_ACCOUNT, COST_TYPES
 
@@ -210,6 +211,8 @@ class Config:
     activity_level: str = DEFAULT_LEVEL
     #: ``[activity.repos]``: repository pattern -> level; the first match wins.
     activity_repos: Mapping[str, str] = field(default_factory=dict)
+    #: ``[activity] extra_commands``: program names added to the built-in list sent at level ``names``.
+    activity_extra_commands: tuple[str, ...] = ()
     path: Path | None = None
 
     def source(self, name: str) -> SourceSettings:
@@ -259,11 +262,11 @@ class Config:
         return lowest_level(self.activity_level_for(repo), BUILT_LEVEL)
 
 
-def _parse_activity(data: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+def _parse_activity(data: Mapping[str, Any]) -> tuple[str, dict[str, str], tuple[str, ...]]:
     table = data.get("activity", {})
     if not isinstance(table, dict):
         raise ConfigError("[activity] must be a table")
-    extra = set(table) - {"level", "repos"}
+    extra = set(table) - {"level", "repos", "extra_commands"}
     if extra:
         raise ConfigError(f"[activity]: unknown key(s) {', '.join(sorted(extra))}")
     level = table.get("level", DEFAULT_LEVEL)
@@ -275,7 +278,16 @@ def _parse_activity(data: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
     for pattern, value in repos.items():
         if value not in LEVELS:
             raise ConfigError(f"[activity.repos] {pattern!r}: the level must be one of {', '.join(LEVELS)}")
-    return level, dict(repos)
+    commands = table.get("extra_commands", [])
+    if not isinstance(commands, list):
+        raise ConfigError("activity.extra_commands must be a list of program names")
+    for name in commands:
+        if not isinstance(name, str) or not COMMAND_NAME.match(name):
+            raise ConfigError(
+                f"activity.extra_commands: {name!r} is not a program name (lower case letters, digits and . _ + -,"
+                " at most 32 characters, no path)"
+            )
+    return level, dict(repos), tuple(dict.fromkeys(commands))
 
 
 def _opt_str(data: Mapping[str, Any], key: str, where: str) -> str | None:
@@ -377,7 +389,7 @@ def parse_config(data: Mapping[str, Any], path: Path | None = None) -> Config:
         isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in long_context.values()
     ):
         raise ConfigError("[long_context] maps model patterns to positive token thresholds")
-    activity_level, activity_repos = _parse_activity(data)
+    activity_level, activity_repos, extra_commands = _parse_activity(data)
     url = _opt_str(data, "url", "")
     if url is not None:
         url = check_server_url(url, allow_insecure_http=flags["allow_insecure_http"])
@@ -397,6 +409,7 @@ def parse_config(data: Mapping[str, Any], path: Path | None = None) -> Config:
         long_context=dict(long_context),
         activity_level=activity_level,
         activity_repos=activity_repos,
+        activity_extra_commands=extra_commands,
         path=path,
     )
 
@@ -495,13 +508,18 @@ exclude_paths = []
 # category and their seconds, files changed, lines added and removed, test runs and failures,
 # subagents, a timeline labelled by category). Sent only to a Specivo server that takes it.
 # "counts" (the default) sends counts and durations only, never a name, command, path or content;
-# "off" sends nothing. "names" and "commits" are accepted but send "counts" for now.
+# "off" sends nothing. "names" adds MCP server names, command names (no arguments), edited files by
+# repository-relative path and subagent types; "commits" adds commit SHAs, branches and subjects.
+# Prompts, output, file contents, diffs, arguments, environment values and absolute paths are never sent.
 [activity]
 level = "counts"
+# Program names sent at "names" in addition to the built-in list (anything else is sent as "other").
+# extra_commands = ["mytool"]
 
 # Repository (host/owner/repo, patterns allowed) -> level; the first match wins. A session whose
 # repository is unknown gets the lowest of level, "counts" and every level listed here.
 [activity.repos]
+# "github.com/acme/*" = "names"
 # "github.com/client-x/*" = "off"
 """
 

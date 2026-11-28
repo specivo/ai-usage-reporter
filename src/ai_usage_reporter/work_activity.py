@@ -57,7 +57,7 @@ import re
 import shlex
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 
 from ai_usage_reporter.activity import (
@@ -70,6 +70,7 @@ from ai_usage_reporter.activity import (
     round_seconds,
     timed_events,
 )
+from ai_usage_reporter.activity_names import OTHER, command_name
 from ai_usage_reporter.model import PROMPT, SPAWN, TOOL_END, TOOL_START, TURN_END, ThreadEvent, UsageEvent
 
 #: The version of this definition; sent as ``activity_version``.
@@ -135,13 +136,48 @@ def classify_argv(argv: Sequence[str]) -> str:
     return _classify_words([str(w) for w in argv], 0)
 
 
+def command_names(command: str, allowed: Collection[str]) -> tuple[str, ...]:
+    """The names sent at level ``names`` for a shell command line: each program's allowed name, else ``other``.
+
+    The programs are found as :func:`classify_command` finds them (assignments and wrappers skipped,
+    a shell's ``-c`` script looked into); see :func:`ai_usage_reporter.activity_names.command_name`.
+    """
+    return _names(_line_programs(command, 0), allowed)
+
+
+def argv_command_names(argv: Sequence[str], allowed: Collection[str]) -> tuple[str, ...]:
+    """:func:`command_names` of a command given as an argument vector."""
+    return _names(_word_programs([str(w) for w in argv], 0), allowed)
+
+
+def _names(programs: Sequence[tuple[str, Sequence[str]]], allowed: Collection[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(command_name(program, arguments, allowed) for program, arguments in programs))
+
+
 def _classify_line(command: str, depth: int) -> str:
     best = "shell"
-    for words in _simple_commands(command):
-        found = _classify_words(words, depth)
+    for program, arguments in _line_programs(command, depth):
+        found = _program_category(program, [w for w in arguments if not w.startswith("-")])
         if _SHELL_RANK[found] > _SHELL_RANK[best]:
             best = found
     return best
+
+
+def _classify_words(words: Sequence[str], depth: int) -> str:
+    best = "shell"
+    for program, arguments in _word_programs(words, depth):
+        found = _program_category(program, [w for w in arguments if not w.startswith("-")])
+        if _SHELL_RANK[found] > _SHELL_RANK[best]:
+            best = found
+    return best
+
+
+def _line_programs(command: str, depth: int) -> list[tuple[str, list[str]]]:
+    """Each program a command line runs: its lower-cased base name and its arguments."""
+    out: list[tuple[str, list[str]]] = []
+    for words in _simple_commands(command):
+        out.extend(_word_programs(words, depth))
+    return out
 
 
 def _simple_commands(command: str) -> list[list[str]]:
@@ -181,7 +217,8 @@ def _skip_options(words: Sequence[str], index: int) -> int:
     return index
 
 
-def _classify_words(words: Sequence[str], depth: int) -> str:
+def _word_programs(words: Sequence[str], depth: int) -> list[tuple[str, list[str]]]:
+    """The program of one simple command after assignments and wrappers (a shell's ``-c`` script: its programs)."""
     index = 0
     while index < len(words):
         word = words[index]
@@ -189,7 +226,7 @@ def _classify_words(words: Sequence[str], depth: int) -> str:
             index += 1
             continue
         base = _base(word)
-        rest = words[index + 1 :]
+        rest = list(words[index + 1 :])
         if base in WRAPPERS:
             index = _skip_options(words, index + 1)
             continue
@@ -207,9 +244,9 @@ def _classify_words(words: Sequence[str], depth: int) -> str:
         if base in SHELLS and depth < _MAX_DEPTH:
             script = _shell_script(rest)
             if script is not None:
-                return _classify_line(script, depth + 1)
-        return _program_category(base, [w for w in rest if not w.startswith("-")])
-    return "shell"
+                return _line_programs(script, depth + 1)
+        return [(base, rest)]
+    return []
 
 
 def _shell_script(arguments: Sequence[str]) -> str | None:
@@ -303,6 +340,12 @@ class ToolRun:
     spawns: bool = False
     #: The part of [start, stop] in the thread's active set.
     seconds: float = 0.0
+    #: Level ``names`` detail, kept by the adapter only for a session whose repository allows it: the
+    #: allowed command names of a shell run, the MCP server of an MCP call, and the edited files the
+    #: run may name as (file hash, repository-relative path, lines added, lines removed).
+    commands: tuple[str, ...] = ()
+    mcp_server: str | None = None
+    named_files: tuple[tuple[str, str, int, int], ...] = ()
 
 
 @dataclass(slots=True)
@@ -319,6 +362,8 @@ class ThreadWork:
     spawns: list[int] = field(default_factory=list)
     #: Runs no request owns (counted for doctor only).
     unplaced_runs: int = 0
+    #: The thread's subagent type (level ``names``), when the adapter kept it.
+    agent_type: str | None = None
 
 
 def _overlap(span: Span, active: Sequence[Span], starts: Sequence[float]) -> float:
@@ -375,6 +420,9 @@ def tool_runs(events: Sequence[ThreadEvent]) -> list[ToolRun]:
                 lines_removed=begin.lines_removed + end.lines_removed,
                 files=tuple(dict.fromkeys((*begin.files, *end.files))),
                 spawns=begin.spawns or end.spawns,
+                commands=tuple(dict.fromkeys((*begin.commands, *end.commands))),
+                mcp_server=begin.mcp_server or end.mcp_server,
+                named_files=tuple(dict.fromkeys((*begin.named_files, *end.named_files))),
                 # A wait for a subagent counts nothing (the subagent counts its own work); a person
                 # answering is outside the active set already.
                 seconds=0.0 if waits else _overlap((start, stop), active, active_starts),
@@ -444,6 +492,7 @@ def thread_work(events: Sequence[ThreadEvent], usage_times: Sequence[float]) -> 
         found = owner((instant, instant), sorted_usage, boundaries)
         return None if found is None else order[found]
 
+    work.agent_type = next((e.agent_type for e in events if e.agent_type), None)
     runs = tool_runs(timed)
     for run in runs:
         found = owner_of(run.start)
@@ -488,6 +537,7 @@ def work_by_thread(
                     pieces=[(indices[i], s, e, label) for i, s, e, label in local.pieces],
                     spawns=[indices[i] for i in local.spawns],
                     unplaced_runs=local.unplaced_runs,
+                    agent_type=local.agent_type,
                 ),
             )
         )
@@ -548,6 +598,79 @@ def summarise(group: GroupWork, window: tuple[float, float]) -> ActivitySummary:
         test_runs=tests,
         test_failed=failed_tests,
         timeline=tuple(build_timeline(group.pieces, window)),
+    )
+
+
+#: The contract's limits of the ``names`` lists.
+MAX_MCP_SERVERS = 50
+MAX_COMMANDS = 100
+MAX_FILES = 200
+
+
+@dataclass(frozen=True, slots=True)
+class NamesSummary:
+    """The ``names`` level detail of one group, built only from what the adapters kept (already allow-listed)."""
+
+    #: (server, runs, whole seconds), most runs first.
+    mcp_servers: tuple[tuple[str, int, int], ...]
+    #: (name, runs, failed runs), most runs first.
+    commands: tuple[tuple[str, int, int], ...]
+    #: (repository-relative path, edits, lines added, lines removed), most edits first.
+    files: tuple[tuple[str, int, int, int], ...]
+    #: Edited files counted but not named (outside the repository, withheld, or beyond MAX_FILES).
+    files_outside: int
+
+
+def _top(counts: dict[str, list[float]], limit: int) -> list[tuple[str, list[float]]]:
+    """The entries with the most runs; beyond *limit* the rest are joined under ``other``."""
+    ordered = sorted(counts.items(), key=lambda item: (-item[1][0], item[0]))
+    if len(ordered) <= limit:
+        return ordered
+    kept = [item for item in ordered if item[0] != OTHER][: limit - 1]
+    names = {name for name, _ in kept}
+    joined = [0.0] * len(ordered[0][1])
+    for name, values in ordered:
+        if name not in names:
+            joined = [a + b for a, b in zip(joined, values, strict=True)]
+    kept.append((OTHER, joined))
+    return sorted(kept, key=lambda item: (-item[1][0], item[0]))
+
+
+def summarise_names(group: GroupWork) -> NamesSummary:
+    """The ``names`` level detail of *group*: MCP servers, command names and edited files (see the module docs)."""
+    servers: dict[str, list[float]] = {}
+    commands: dict[str, list[float]] = {}
+    files: dict[str, list[float]] = {}
+    edited: set[str] = set()
+    path_of: dict[str, str] = {}
+    for run in group.runs:
+        if run.category == "mcp" and run.mcp_server:
+            entry = servers.setdefault(run.mcp_server, [0, 0.0])
+            entry[0] += 1
+            entry[1] += run.seconds
+        for name in dict.fromkeys(run.commands):
+            entry = commands.setdefault(name, [0, 0])
+            entry[0] += 1
+            entry[1] += int(run.failed)
+        if run.category != "edit" or run.failed:
+            continue
+        edited.update(run.files)
+        for path in dict.fromkeys(path for _, path, _, _ in run.named_files):
+            files.setdefault(path, [0, 0, 0])[0] += 1
+        for file_hash, path, added, removed in run.named_files:
+            if file_hash in run.files:
+                path_of[file_hash] = path
+            entry = files[path]
+            entry[1] += added
+            entry[2] += removed
+    kept_files = sorted(files.items(), key=lambda item: (-item[1][0], item[0]))[:MAX_FILES]
+    kept_paths = {path for path, _ in kept_files}
+    named = {file_hash for file_hash, path in path_of.items() if path in kept_paths}
+    return NamesSummary(
+        mcp_servers=tuple((name, int(v[0]), round_seconds(v[1])) for name, v in _top(servers, MAX_MCP_SERVERS)),
+        commands=tuple((name, int(v[0]), int(v[1])) for name, v in _top(commands, MAX_COMMANDS)),
+        files=tuple((path, int(v[0]), int(v[1]), int(v[2])) for path, v in kept_files),
+        files_outside=len(edited - named),
     )
 
 

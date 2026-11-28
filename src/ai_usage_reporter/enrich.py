@@ -37,6 +37,7 @@ programs off on the command line, which overrides the repository's config
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from ai_usage_reporter.activity import ACTIVE_TIME_VERSION, round_seconds
+from ai_usage_reporter.activity_names import clean_branch, clean_subject
+from ai_usage_reporter.activity_record import CommitDetail
 from ai_usage_reporter.aggregate import Bucket
 from ai_usage_reporter.config import Config
 from ai_usage_reporter.record import (
@@ -136,6 +139,15 @@ class GitInfo:
     runner: GitRunner = run_git
     _remotes: dict[str, str | None] = field(default_factory=dict)
     _emails: dict[str, str | None] = field(default_factory=dict)
+    _tops: dict[str, str | None] = field(default_factory=dict)
+
+    def toplevel(self, cwd: str) -> str | None:
+        """The top level of the repository *cwd* is in (``git rev-parse --show-toplevel``), or ``None``."""
+        if cwd not in self._tops:
+            out = self.runner(["rev-parse", "--show-toplevel"], cwd)
+            line = out.strip() if out else ""
+            self._tops[cwd] = line if line and "\n" not in line and os.path.isabs(line) else None
+        return self._tops[cwd]
 
     def repo_hint(self, cwd: str) -> str | None:
         if cwd not in self._remotes:
@@ -149,28 +161,69 @@ class GitInfo:
             self._emails[cwd] = out.strip() if out and out.strip() else None
         return self._emails[cwd]
 
-    def commits(self, cwd: str, start: datetime, end: datetime) -> tuple[str, ...]:
+    def _log(self, cwd: str, start: datetime, end: datetime, fmt: str, *extra: str) -> str | None:
+        """``git log`` of the commits the local git user made in *cwd* between *start* and *end* (plus grace)."""
         email = self.user_email(cwd)
         if email is None:
-            return ()
-        out = self.runner(
+            return None
+        return self.runner(
             [
                 "log",
                 "--no-show-signature",
                 "--all",
+                *extra,
                 f"--since={start.isoformat()}",
                 f"--until={(end + COMMIT_GRACE).isoformat()}",
                 f"--author=<{email}>",
                 "--fixed-strings",
-                "--format=%H",
+                f"--format={fmt}",
                 "-n",
                 "100",
             ],
             cwd,
         )
+
+    def commits(self, cwd: str, start: datetime, end: datetime) -> tuple[str, ...]:
+        out = self._log(cwd, start, end, "%H")
         if not out:
             return ()
         return tuple(sorted({line.strip() for line in out.splitlines() if line.strip()}))
+
+    def commit_log(self, cwd: str, start: datetime, end: datetime) -> tuple[CommitDetail, ...]:
+        """The same commits as :meth:`commits`, with what level ``commits`` sends of each (already cleaned).
+
+        Each commit's branch is the local branch it was reached from (``--source``); a commit reached only
+        from another ref (a tag, a remote, the stash) has none. The subject is the first line.
+        """
+        # %B is the raw message: only its first line is the subject (%s would join a first paragraph that
+        # runs over several lines, body text included). Records end with \x1e, fields with \x1f.
+        out = self._log(cwd, start, end, "%H%x1f%S%x1f%cI%x1f%B%x1e", "--source")
+        if not out:
+            return ()
+        found: dict[str, CommitDetail] = {}
+        for entry in out.split("\x1e"):
+            parts = entry.lstrip("\n").split("\x1f", 3)
+            if len(parts) != 4 or not _SHA.match(parts[0]) or parts[0].lower() in found:
+                continue
+            sha = parts[0].lower()
+            first_line = parts[3].split("\n", 1)[0]
+            found[sha] = CommitDetail(
+                sha=sha, branch=clean_branch(parts[1]), committed_at=_iso(parts[2]), subject=clean_subject(first_line)
+            )
+        return tuple(sorted(found.values(), key=lambda c: (c.committed_at or "", c.sha)))
+
+
+_SHA = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def _iso(text: str) -> str | None:
+    try:
+        moment = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass

@@ -505,28 +505,89 @@ How it is worked out (definition version 1):
 ```toml
 [activity]
 level = "counts"            # off | counts | names | commits
+# extra_commands = ["mytool"]  # program names sent at names, in addition to the built-in list
 
 [activity.repos]            # repository patterns as in [projects]; the first match wins
-"github.com/client-x/*" = "off"
+"github.com/acme/*" = "commits"
+"github.com/client-x/*" = "counts"
+"github.com/secret/*" = "off"
 ```
 
 | Level | Sends |
 |---|---|
 | `off` | Nothing: no work activity record at all |
 | `counts` (default) | The fields above: counts, durations, line totals, the labelled timeline. No names of anything |
-| `names`, `commits` | Accepted, but not built yet: such sessions send `counts` records. A later release adds command names, repository-relative paths, MCP server names and subagent types (`names`), and commit SHAs and subjects (`commits`) |
+| `names` | `counts` plus MCP server names, command names (never arguments), edited files by repository-relative path, the number of edited files not named, and a subagent's type |
+| `commits` | `names` plus the commits you made in the session's time: SHA, branch, commit time and subject line (on the main thread's record) |
 
 The repository is the one the usage records of the group name (`host/owner/repo`, from git or the
 tool's log); when they name several, the lowest level wins. A session whose repository is unknown
 (git enrichment off, no remote, no git) could be any of them, so it gets the lowest of the global
 level, `counts` and every level in `[activity.repos]`: one `"off"` pattern holds back every session
-without a known repository. Switching a repository to `off` stops sending its activity; what was sent before stays in
-Specivo.
+without a known repository, and such a session never gets more than `counts`. Switching a
+repository to `off` stops sending its activity; what was sent before stays in Specivo.
+
+To keep a client's repositories aggregate-only, give them a pattern of their own set to `counts`
+(or `off`), even when the global level is higher. The pattern decides, not anyone's memory:
+`ai-usage doctor` prints each pattern's level and warns about a pattern that grants more than the
+global level.
+
+#### What `names` adds
+
+| Field | Content |
+|---|---|
+| `commands` | Per command name: runs and failed runs. The name is the program's base name, lower-cased, after the same splitting and skipping of assignments and wrappers as the categories, and only when it is on the built-in list of common developer tools (`git`, `pytest`, `python`, `uv`, `npm`, `make`, `docker`, `cargo`, `ruff`, `ls`, `grep`, `curl` and so on) or in `extra_commands`; anything else is `other`. For `git` the verb is added when it is a known one (`git commit`, `git status`). A script path, an alias, an argument, an option value or an environment assignment is never sent |
+| `files` | Up to 200 edited files: the path relative to the git top level of the session's working directory (symbolic links resolved), edits, lines added and removed |
+| `files_outside` | Edited files counted but not named: outside the repository (`/etc/hosts`, `~/notes.md`, `../other-repo/x`), behind a symbolic link that leaves it, with `..`, `:`, a backslash or a control character, longer than 255 characters, beyond the first 200, or with a secret-looking name (any part matching `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, `*credential*`, `*secret*`, `*password*`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `*.tfstate`, `*.tfvars` and the like) |
+| `mcp_servers` | Per MCP server: runs and seconds. The server name lower-cased, when it is a slug (`a-z`, `0-9`, `_ . -`), else `other` |
+| `agent_type` | A subagent thread's type (Claude Code's `agentType`, Codex's `agent_role`), lower-cased, when it is a slug (`:` allowed, as in `plugin:agent`), else `other` |
+
+An example `names` record (the counts fields shortened):
+
+```json
+{
+  "level": "names",
+  "thread_kind": "main",
+  "categories": {"edit": {"count": 3, "seconds": 4}, "test": {"count": 1, "seconds": 60}},
+  "files_changed": 3,
+  "commands": [{"name": "pytest", "count": 1, "failed": 1}, {"name": "git commit", "count": 1, "failed": 0}],
+  "files": [{"path": "src/app/views.py", "edits": 2, "added": 14, "removed": 3}],
+  "files_outside": 2,
+  "mcp_servers": [{"server": "specivo", "count": 3, "seconds": 4}]
+}
+```
+
+#### What `commits` adds
+
+`commits`: up to 100 commits that the local git user (`git config user.email`) made in the
+repository during the record's time window (plus ten minutes), found with the same read-only,
+hardened `git log` as the commit SHAs of usage records: the full SHA, the local branch it was
+reached from (none for a tag, a remote branch or the stash), the commit time in UTC and the subject
+line. Control and bidirectional formatting characters are removed from the subject, it is cut to
+200 characters, and a subject or branch that looks like it holds a credential (an API token, a
+private key, `password=...`, a URL with a login, a long random string) is left out. Only the main
+thread's record carries the commits.
+
+```json
+"commits": [
+  {"sha": "4f1c...e2", "branch": "feat/login", "committed_at": "2026-11-05T10:12:44Z", "subject": "feat: add login form"}
+]
+```
+
+These levels need git (`git_enrichment`, not `--no-git`): without it the repository is unknown and
+the records stay at `counts`. A server that takes fewer levels gets each record at the highest
+level it takes.
 
 **Never sent at any level:** prompts, model output, file contents, diffs, command arguments,
 environment variables, absolute paths, paths outside the repository, tool output, URLs fetched,
 search queries. The record is built field by field from an allowlist; a field above the record's
-level is never built (Specivo rejects a record that has one).
+level is never built (Specivo rejects a record that has one), and the serializer checks every
+name once more against the same allow-lists before it is sent.
+
+**What stays on this machine.** Names are kept in the local parse cache only for sessions whose
+repository is granted `names` or more, already reduced to the allowed values. Changing the levels,
+`extra_commands` or `exclude_paths` parses the logs again, so a session never keeps names the new
+settings would not send. The ledger keeps each record as it was sent.
 
 ### Sending
 
@@ -543,8 +604,9 @@ level is never built (Specivo rejects a record that has one).
 - `ai-usage show-payload` and `push --dry-run` print the activity records a push would send, after
   the usage records, in their own `specivo.agent-activity.v1` envelope (with a heading on standard
   error). `push --sink json --output usage.json` writes them to `usage.activity.json`.
-- `ai-usage doctor` shows the level, the per-repository patterns, the records per source and how
-  many groups a level of `off` left out, and whether the server takes work activity.
+- `ai-usage doctor` shows the level, the per-repository patterns (with a warning for a pattern that
+  grants more than the global level), the records per source and level, how many groups a level of
+  `off` left out, and whether the server takes work activity.
 
 | Tool | Work activity |
 |---|---|
@@ -760,15 +822,18 @@ your repositories in `[projects]` to get the precise reasons.
   takes it): per session, thread, day and issue segment, the number of tool runs and their seconds
   by category, the number of files changed, lines added and removed, test runs and failures,
   subagents started, a timeline of category-labelled segments, and a hashed thread id. No names of
-  anything: no command, path, file name, MCP server or commit. See [Work activity](#work-activity).
+  anything: no command, path, file name, MCP server or commit. Only for repositories you set to
+  `names` or `commits`: allow-listed command names, MCP server names, repository-relative paths of
+  edited files, subagent types, and (at `commits`) your commits' SHAs, branches and subject lines.
+  See [Work activity](#work-activity).
 - **Never sent, printed or logged:** prompts, responses, code, tool input and output, file paths,
   working directories, file names, remote URLs with credentials.
 - The record sent is built from an allowlist and checked field by field against the contract.
 - `ai-usage show-payload` and `push --dry-run` show exactly what a push would send now.
 - The local state database keeps the paths of the log files it read, to skip unchanged ones, and
-  the records it sent (usage and work activity). For work activity it keeps only categories, counts
-  and hashes of edited files' paths, never a command, path, patch or output. It stays on your
-  machine.
+  the records it sent (usage and work activity). For work activity it keeps categories, counts
+  and hashes of edited files' paths, never an argument, patch or output; the allow-listed names of
+  the `names` level only for repositories granted it. It stays on your machine.
 - `exclude_paths` in the config keeps sessions that ran in those directories out entirely.
 - For the Claude Code route, only the host of `ANTHROPIC_BASE_URL` is read from Claude Code's
   settings files and hook environment (those hold API tokens; nothing else is kept), and the
@@ -803,7 +868,7 @@ your repositories in `[projects]` to get the precise reasons.
 | `agent_log_issues` | Split long sessions by the issues the agent marked with its Specivo tool calls and send them (default `true`); see [Long sessions on several issues](#long-sessions-on-several-issues) |
 | `active_time` | Send the measured active time of each record (seconds and spans, default `true`); see [Active time](#active-time) |
 | `exclude_paths` | Sessions that ran in these directories are never reported |
-| `[activity]` | `level = "counts"` (default), `"off"`, `"names"` or `"commits"` (the last two send `counts` for now): how much work activity to send; see [Work activity](#work-activity) |
+| `[activity]` | `level = "counts"` (default), `"off"`, `"names"` or `"commits"`: how much work activity to send; `extra_commands = [...]` adds program names to the built-in list sent at `names`; see [Work activity](#work-activity) |
 | `[activity.repos]` | Repository pattern (as in `[projects]`) → work activity level; the first match wins. A session without a known repository gets the lowest of `level`, `counts` and every level listed here |
 | `[sources.<name>]` | `enabled = false` turns a source off; `roots = [...]` reads other directories; `via = "ccusage"` counts the tool through `import ccusage` instead of its logs; `project = "KEY"` is the tool's project when no `[projects]` repository pattern matches (for example sessions outside any git repository) |
 | `[[cost_rules]]` | `tool`, `model`, `repo`, `route`, `cwd` (patterns) → `cost_type`, `subscription_hint`, `billing_account`; the first match wins. See [Costs](#costs) |

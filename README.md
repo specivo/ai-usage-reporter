@@ -216,14 +216,17 @@ Per session, thread, day and issue, the reporter also sends a summary of the age
 machine (tool runs by category and their seconds, files changed, lines added and removed, test runs
 and failures, subagents, a labelled timeline) to Specivo servers that take it (0.16.0 or later).
 The default level, `counts`, sends counts and durations only, never a name, command, path or
-content; `[activity] level = "off"` (globally or per repository) sends nothing. See
-[Work activity](docs/index.md#work-activity).
+content; `[activity] level = "off"` (globally or per repository) sends nothing. Repositories you
+opt in (`names`, `commits`) also send allow-listed command names, MCP servers, repository-relative
+file paths and subagent types, and your commits' SHAs and subjects; never arguments, contents,
+prompts or paths outside the repository. See [Work activity](docs/index.md#work-activity).
 
 ## Privacy
 
 - **Never sent, never printed, never logged:** prompts, responses, code, tool input and output
-  (of the agent's Specivo calls only the tool name and the issue key are read), file paths,
-  working directories, file names, git remote credentials.
+  (of the agent's Specivo calls only the tool name and the issue key are read), absolute file
+  paths, working directories, git remote credentials, and (unless a repository is set to the work
+  activity level `names` or `commits`) file names, command names and commit subjects.
 - The record that goes on the wire is a separate type with exactly the contract's fields. It is
   built from an allowlist, field by field, and every value is checked against the contract's
   format; anything that does not fit is left out.
@@ -241,7 +244,9 @@ content; `[activity] level = "off"` (globally or per repository) sends nothing. 
 - The test suite plants canary strings in prompts, tool output, paths and git credentials of the
   fixtures and checks that none of them reaches any sink, the console or the state ledger; for work
   activity also in command arguments, environment assignments, edited file paths, file contents,
-  patches and MCP arguments, checked against the payloads, the console and the whole state database.
+  patches and MCP arguments, checked against the payloads, the console and the whole state database
+  at every level; canaries in repository file names and commit subjects appear only at the level
+  that sends them.
 
 ## Configuration
 
