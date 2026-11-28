@@ -67,7 +67,13 @@ What the transcript format looks like, and what this adapter does with it:
   - for an edit: lines added and removed from ``toolUseResult.structuredPatch``
     (the ``+`` and ``-`` lines of its hunks; a new file written by ``Write``
     counts its content's lines as added), and the file as a local hash of
-    ``toolUseResult.filePath``.
+    ``toolUseResult.filePath``;
+  - only when the pipeline passes a :class:`~ai_usage_reporter.activity_names.NameDetail`
+    and the line's ``cwd`` is in a repository granted level ``names``: the
+    allow-listed command names of a ``Bash`` command, the MCP server of an
+    ``mcp__<server>__<tool>`` call, the edited file's repository-relative path,
+    and a subagent transcript's type (``agentType`` of its ``.meta.json``, nothing
+    else of that file).
 
 - **Route.** Claude Code does not log the endpoint it called, so the route
   comes from, in this order:
@@ -102,6 +108,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ai_usage_reporter.activity_names import NameDetail, agent_type_name, mcp_server_name
 from ai_usage_reporter.adapters import DiscoveryContext, HookSpec
 from ai_usage_reporter.adapters._jsonl import get_str, iter_json_lines
 from ai_usage_reporter.adapters._routes import url_host
@@ -120,7 +127,7 @@ from ai_usage_reporter.model import (
     parse_timestamp,
 )
 from ai_usage_reporter.state import State
-from ai_usage_reporter.work_activity import classify_command, file_identity, patch_lines, text_lines
+from ai_usage_reporter.work_activity import classify_command, command_names, file_identity, patch_lines, text_lines
 
 #: The environment variable that sends Claude Code to another endpoint (a gateway).
 BASE_URL_ENV = "ANTHROPIC_BASE_URL"
@@ -162,6 +169,29 @@ def tool_category(name: str | None, arguments: object) -> str:
     if name and name.startswith("mcp__"):
         return "mcp"
     return TOOL_CATEGORIES.get(name or "", "other")
+
+
+def call_names(detail: NameDetail, name: str | None, arguments: object) -> dict[str, Any]:
+    """Level ``names`` detail of a tool call: allowed command names of a ``Bash`` command, an MCP server."""
+    if name == "Bash":
+        command = arguments.get("command") if isinstance(arguments, dict) else None
+        return {"commands": command_names(command, detail.commands)} if isinstance(command, str) else {}
+    if name and name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        return {"mcp_server": mcp_server_name(parts[1] if len(parts) == 3 else None)}
+    return {}
+
+
+def subagent_type(transcript: Path) -> str | None:
+    """The allowed type name of a subagent transcript, from ``agentType`` of its ``.meta.json`` (nothing else)."""
+    meta = transcript.with_name(transcript.name.split(".", 1)[0] + ".meta.json")
+    try:
+        if meta.stat().st_size > MAX_SETTINGS_BYTES:
+            return None
+        data = json.loads(meta.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return agent_type_name(data.get("agentType")) if isinstance(data, dict) else None
 
 
 def edit_detail(result: object) -> tuple[int, int, tuple[str, ...]]:
@@ -312,12 +342,16 @@ class ClaudeCodeAdapter:
         #: Usage waits for the end of the file, where the organization line (wherever it was) is known.
         usage: list[UsageEvent] = []
         organization: str | None = None
+        detail = src.detail
+        agent_type = subagent_type(src.path) if detail is not None and is_subagent_file else None
         for line in iter_json_lines(src.path, src.stats):
             if line.get("type") == "session-owner":
                 organization = organization or get_str(line, "organizationUuid")
                 continue
             thread = file_thread if is_subagent_file else _sidechain_thread(line)
-            for thread_event in self._thread_events(line, file_session, is_subagent_file, thread, names):
+            for thread_event in self._thread_events(
+                line, file_session, is_subagent_file, thread, names, detail, agent_type
+            ):
                 src.stats.thread_events += 1
                 yield thread_event
             message = line.get("message")
@@ -398,8 +432,14 @@ class ClaudeCodeAdapter:
         is_subagent_file: bool,
         thread: str | None,
         names: dict[str, str | None],
+        detail: NameDetail | None = None,
+        agent_type: str | None = None,
     ) -> Iterator[ThreadEvent]:
-        """The thread events of one line (see the module docs); reads ids, names and the permission source only."""
+        """The thread events of one line (see the module docs); reads ids, names and the permission source only.
+
+        With *detail* and a working directory whose repository allows level ``names``, also the
+        allow-listed names of the call (see :mod:`ai_usage_reporter.activity_names`).
+        """
         kind = line.get("type")
         if kind not in ("user", "assistant", "system"):
             return
@@ -408,8 +448,14 @@ class ClaudeCodeAdapter:
             return
         session = file_session if is_subagent_file else (get_str(line, "sessionId") or file_session)
         uuid = get_str(line, "uuid")
+        cwd = get_str(line, "cwd")
+        keep = detail if detail is not None and detail.allows(cwd, None) else None
+        if keep is not None and agent_type is not None:
+            detail_type: dict[str, Any] = {"agent_type": agent_type}
+        else:
+            detail_type = {}
 
-        def event(name: str, call_id: str | None = None, **detail: Any) -> ThreadEvent:
+        def event(name: str, call_id: str | None = None, **extra: Any) -> ThreadEvent:
             origin = uuid or f"{session}|{thread or ''}|{when.isoformat()}"
             return ThreadEvent(
                 tool=self.name,
@@ -419,7 +465,8 @@ class ClaudeCodeAdapter:
                 kind=name,
                 call_id=call_id,
                 key=f"{origin}|{name}|{call_id or ''}",
-                **detail,
+                **detail_type,
+                **extra,
             )
 
         if kind == "system":
@@ -447,6 +494,7 @@ class ClaudeCodeAdapter:
                     human_wait=tool in HUMAN_WAIT_TOOLS,
                     category=tool_category(tool, block.get("input")),
                     spawns=tool in SUBAGENT_TOOLS,
+                    **(call_names(keep, tool, block.get("input")) if keep is not None else {}),
                 )
             return
         results = [b for b in blocks if b.get("type") == "tool_result"]
@@ -462,11 +510,13 @@ class ClaudeCodeAdapter:
             tool = names.get(call_id)
             failed = block.get("is_error") is True
             # A line holds one toolUseResult: it describes the block only when the block is alone.
-            added, removed, files = (
-                edit_detail(line.get("toolUseResult"))
-                if tool in EDIT_TOOLS and not failed and len(results) == 1
-                else (0, 0, ())
-            )
+            edits = tool in EDIT_TOOLS and not failed and len(results) == 1
+            added, removed, files = edit_detail(line.get("toolUseResult")) if edits else (0, 0, ())
+            named: tuple[tuple[str, str, int, int], ...] = ()
+            if keep is not None and files:
+                result = line.get("toolUseResult")
+                relative = keep.paths.relative(cwd, result.get("filePath") if isinstance(result, dict) else None)
+                named = ((files[0], relative, added, removed),) if relative else ()
             yield event(
                 TOOL_END,
                 call_id,
@@ -477,6 +527,7 @@ class ClaudeCodeAdapter:
                 lines_added=added,
                 lines_removed=removed,
                 files=files,
+                **({"named_files": named} if named else {}),
             )
 
     def _marks(

@@ -110,6 +110,12 @@ What the rollout format looks like, and what this adapter does with it:
   - for a ``FileChange``: per changed file, lines added (an ``add`` counts its
     ``content``'s lines, an ``update`` the ``+`` and ``-`` lines of its
     ``unified_diff``, a ``delete`` none) and the file as a local hash of its path;
+  - only when the pipeline passes a :class:`~ai_usage_reporter.activity_names.NameDetail`
+    and the session's repository (its logged URL, else its ``cwd``'s remote) is
+    granted level ``names``: the allow-listed command names of a
+    ``CommandExecution``, the MCP server of an ``McpToolCall``, each changed
+    file's repository-relative path with its lines, and a subagent rollout's
+    ``agent_role``;
   - a ``SubAgentActivity`` of ``kind`` ``started`` is a subagent the thread
     started (a ``spawn`` note, which active time ignores); it is the only source
     of spawns, so a subagent is counted once. An event is named by its ``turn_id`` and ``item.id``, so a copied line
@@ -125,6 +131,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ai_usage_reporter.activity_names import NameDetail, agent_type_name, mcp_server_name
 from ai_usage_reporter.adapters import DiscoveryContext, HookSpec
 from ai_usage_reporter.adapters._jsonl import get_dict, get_str, iter_json_lines, zstd_available
 from ai_usage_reporter.adapters._routes import is_local, maker_of
@@ -144,8 +151,10 @@ from ai_usage_reporter.model import (
     parse_timestamp,
 )
 from ai_usage_reporter.work_activity import (
+    argv_command_names,
     classify_argv,
     classify_command,
+    command_names,
     file_identity,
     text_lines,
     unified_diff_lines,
@@ -217,14 +226,24 @@ def item_detail(item_type: str, item: dict[str, object]) -> dict[str, Any]:
         return {}
     if status not in (None, "completed"):
         return {"failed": True}
+    added = removed = 0
+    files: list[str] = []
+    for path, plus, minus in file_changes(item):
+        added, removed = added + plus, removed + minus
+        if path:
+            files.append(file_identity(path))
+    return {"lines_added": added, "lines_removed": removed, "files": tuple(dict.fromkeys(files))}
+
+
+def file_changes(item: dict[str, object]) -> list[tuple[str | None, int, int]]:
+    """Each change of a ``FileChange``: its path (local only) and the lines it added and removed."""
     changes = item.get("changes")
     pairs: list[tuple[object, object]] = []
     if isinstance(changes, dict):
         pairs = list(changes.items())
     elif isinstance(changes, list):
         pairs = [(c.get("path"), c) for c in changes if isinstance(c, dict)]
-    added = removed = 0
-    files: list[str] = []
+    out: list[tuple[str | None, int, int]] = []
     for path, change in pairs:
         if not isinstance(change, dict):
             continue
@@ -232,14 +251,37 @@ def item_detail(item_type: str, item: dict[str, object]) -> dict[str, Any]:
         if isinstance(kind, dict):
             kind = kind.get("type")
         diff = change.get("unified_diff") if isinstance(change.get("unified_diff"), str) else change.get("diff")
+        added = removed = 0
         if kind == "add" and isinstance(change.get("content"), str):
-            added += text_lines(str(change["content"]))
+            added = text_lines(str(change["content"]))
         elif kind == "update" and isinstance(diff, str):
-            plus, minus = unified_diff_lines(diff)
-            added, removed = added + plus, removed + minus
-        if isinstance(path, str) and path:
-            files.append(file_identity(path))
-    return {"lines_added": added, "lines_removed": removed, "files": tuple(dict.fromkeys(files))}
+            added, removed = unified_diff_lines(diff)
+        out.append((path if isinstance(path, str) and path else None, added, removed))
+    return out
+
+
+def item_names(detail: NameDetail, item_type: str, item: dict[str, object], cwd: str | None) -> dict[str, Any]:
+    """Level ``names`` detail of a completed tool item: allowed command names, the MCP server, named files."""
+    if item_type == "CommandExecution":
+        command = item.get("command")
+        if isinstance(command, list):
+            return {"commands": argv_command_names([str(word) for word in command], detail.commands)}
+        return {"commands": command_names(command, detail.commands)} if isinstance(command, str) else {}
+    if item_type == "McpToolCall":
+        return {"mcp_server": mcp_server_name(item.get("server"))}
+    if item_type != "FileChange" or item.get("status") not in (None, "completed"):
+        return {}
+    per_file: dict[str, list[int]] = {}
+    for path, added, removed in file_changes(item):
+        if not path:
+            continue
+        relative = detail.paths.relative(cwd, path)
+        if relative:
+            entry = per_file.setdefault(file_identity(path) + "\0" + relative, [0, 0])
+            entry[0] += added
+            entry[1] += removed
+    named = tuple((key.split("\0", 1)[0], key.split("\0", 1)[1], lines[0], lines[1]) for key, lines in per_file.items())
+    return {"named_files": named} if named else {}
 
 
 def _raw(value: object) -> Raw | None:
@@ -344,6 +386,8 @@ class CodexAdapter:
         has_items = False
         #: A subagent's rollout starts when its first session_meta was written: anything earlier is copied.
         child_start: datetime | None = None
+        detail = src.detail
+        agent_type: str | None = None
         for line in iter_json_lines(src.path, src.stats):
             kind = line.get("type")
             payload = line.get("payload")
@@ -368,6 +412,8 @@ class CodexAdapter:
                     session = (root if root and root.lower() != own else parent).lower()
                     child = own
                     child_start = parse_timestamp(line.get("timestamp"))
+                    if detail is not None:
+                        agent_type = agent_type_name(payload.get("agent_role"))
                     start = payload.get("subagent_history_start_ordinal")
                     if isinstance(start, int) and not isinstance(start, bool):
                         history_start = start
@@ -383,7 +429,8 @@ class CodexAdapter:
             if payload.get("type") in ("function_call", "mcp_tool_call_end", "item_completed"):
                 if kind == "event_msg" and payload.get("type") == "item_completed":
                     has_items = True
-                    thread_events.extend(self._item_events(line, payload, session, child))
+                    keep = detail if detail is not None and detail.allows(cwd, repo_url) else None
+                    thread_events.extend(self._item_events(line, payload, session, child, keep, cwd, agent_type))
                 for issue, marked_at in self._marks(line, payload, marked, creating):
                     yield UsageEvent(
                         tool=self.name,
@@ -489,9 +536,20 @@ class CodexAdapter:
         return self._thread_event(session, child, when, name, key=f"{origin}|{name}")
 
     def _item_events(
-        self, line: dict[str, object], payload: dict[str, object], session: str, child: str | None
+        self,
+        line: dict[str, object],
+        payload: dict[str, object],
+        session: str,
+        child: str | None,
+        keep: NameDetail | None = None,
+        cwd: str | None = None,
+        agent_type: str | None = None,
     ) -> Iterator[ThreadEvent]:
-        """The thread events of one ``item_completed`` line: two ``model`` events, a tool run, or nothing."""
+        """The thread events of one ``item_completed`` line: two ``model`` events, a tool run, or nothing.
+
+        With *keep* (the session's repository allows level ``names``), a tool run also carries the
+        allow-listed names of the call (see :mod:`ai_usage_reporter.activity_names`).
+        """
         item = get_dict(payload, "item")
         if item is None:
             return
@@ -518,12 +576,16 @@ class CodexAdapter:
             return
         if item_id is None:
             return  # a tool run cannot be paired without its id
-        flags = {
+        flags: dict[str, Any] = {
             "human_wait": human_wait,
             "subagent_wait": item_type == "CollabAgentToolCall" and tool == SUBAGENT_WAIT_TOOL,
         }
         category = "other" if human_wait else item_category(item_type, item)
         detail = item_detail(item_type, item)
+        if keep is not None:
+            detail.update(item_names(keep, item_type, item, cwd))
+            if agent_type is not None and child is not None:
+                flags["agent_type"] = agent_type
         for when, name in ((started, TOOL_START), (completed, TOOL_END)):
             if when is not None:
                 yield self._thread_event(

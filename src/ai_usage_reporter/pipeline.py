@@ -11,10 +11,22 @@ anchored to the usage record of its session, day and segment with the earliest
 request (``usage_key``), and built at the level the config gives the session's
 repository (none at ``off``). ``deliver_activity`` sends them after the usage, to
 a server that takes them, only once their usage record is in the ledger.
+
+**Levels ``names`` and ``commits``.** Only when the config grants ``names`` or
+more to some repository (and git may be run) do the adapters get a
+:class:`~ai_usage_reporter.activity_names.NameDetail`; with it they keep the
+allow-listed names of a tool call, and only for sessions whose repository is
+granted ``names`` (an unknown repository never is). Its fingerprint is part of
+the parse cache's version, so changing the levels or ``extra_commands`` parses
+again and a session never keeps names a later config would not allow. Commits
+are read from git (:meth:`~ai_usage_reporter.enrich.GitInfo.commit_log`) only
+for a main thread's record at level ``commits``.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import os
 from collections import Counter
@@ -25,12 +37,19 @@ from pathlib import Path
 from typing import Any
 
 from ai_usage_reporter.activity import Span, attribute_threads, deduplicate_thread_events
+from ai_usage_reporter.activity_names import NameDetail, PathResolver, allowed_commands
 from ai_usage_reporter.activity_record import (
+    COMMITS,
+    COUNTS,
+    LEVELS,
+    NAMES,
     OFF,
     ActivityRecord,
     ActivityRecordError,
+    CommitDetail,
     activity_key,
     lowest_level,
+    reaches,
     thread_hash,
 )
 from ai_usage_reporter.adapters import Adapter, DiscoveryContext, Registry, parse_all
@@ -55,6 +74,7 @@ from ai_usage_reporter.record import (
     RecordError,
     canonical_json,
     gate_optional_fields,
+    normalise_repo,
     opaque_session_id,
 )
 from ai_usage_reporter.segments import segment_issues, split_markers
@@ -62,7 +82,7 @@ from ai_usage_reporter.sinks import PENDING, Outcome, Sink
 from ai_usage_reporter.sinks.specivo import SinkError
 from ai_usage_reporter.state import CONFLICT, REJECTED, SENT, FileIdentity, State
 from ai_usage_reporter.state import PENDING as STATE_PENDING
-from ai_usage_reporter.work_activity import GroupWork, ToolRun, summarise, work_by_thread
+from ai_usage_reporter.work_activity import GroupWork, ToolRun, summarise, summarise_names, work_by_thread
 
 #: The contract refuses usage_date older than this many days.
 DEFAULT_MAX_AGE_DAYS = 400
@@ -191,15 +211,22 @@ def _read_sources(
     state: State | None,
     report: SourceReport,
     out: list[UsageEvent | ThreadEvent],
+    detail: NameDetail | None = None,
 ) -> None:
-    """Parse each source file (or reuse its cached events) into *out*."""
+    """Parse each source file (or reuse its cached events) into *out*.
+
+    With *detail* the adapter may keep level ``names`` detail; the cache version then carries its
+    fingerprint, so events cached under other settings are parsed again.
+    """
+    version = adapter.parser_version + (f"|names:{detail.fingerprint}" if detail is not None else "")
     for src in sources:
+        src.detail = detail
         try:
             identity = FileIdentity.of(src.path, src.companions)
         except OSError:
             report.failed_files += 1
             continue
-        cached = state.cached_events(src.path, identity, adapter.parser_version) if state else None
+        cached = state.cached_events(src.path, identity, version) if state else None
         if cached is not None:
             report.reused += 1
             file_events = cached
@@ -218,13 +245,50 @@ def _read_sources(
                     src.path,
                     name,
                     identity,
-                    adapter.parser_version,
+                    version,
                     file_events,
                     lines=src.stats.lines,
                     malformed_lines=src.stats.malformed_lines,
                     skipped_events=src.stats.skipped_events,
                 )
         out.extend(file_events)
+
+
+#: The version of what adapters keep for level ``names`` (part of the detail fingerprint).
+NAME_DETAIL_VERSION = 1
+
+
+def name_detail(config: Config, git: GitInfo | None, excluded: Sequence[str]) -> NameDetail | None:
+    """What adapters may keep for level ``names``; ``None`` when no repository is granted it or git cannot run.
+
+    A session's repository is the one the tool logged, else the ``origin`` remote of its working directory
+    (as for usage records); an unknown repository or an excluded directory never allows names.
+    """
+    levels = (config.activity_level, *config.activity_repos.values())
+    if git is None or not any(reaches(level, NAMES) for level in levels):
+        return None
+    decided: dict[tuple[str | None, str | None], bool] = {}
+
+    def allows(cwd: str | None, repo_url: str | None) -> bool:
+        key = (cwd, repo_url)
+        if key not in decided:
+            if not cwd or _excluded(cwd, excluded):
+                decided[key] = False
+            else:
+                repo = normalise_repo(repo_url) or git.repo_hint(cwd)
+                decided[key] = repo is not None and reaches(config.activity_sent_level(repo), NAMES)
+        return decided[key]
+
+    commands = allowed_commands(config.activity_extra_commands)
+    settings = [
+        NAME_DETAIL_VERSION,
+        config.activity_level,
+        list(config.activity_repos.items()),
+        sorted(commands),
+        sorted(excluded),
+    ]
+    fingerprint = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
+    return NameDetail(commands=commands, allows=allows, paths=PathResolver(git.toplevel), fingerprint=fingerprint)
 
 
 def native_sources(config: Config, registry: Registry) -> tuple[str, ...]:
@@ -257,6 +321,8 @@ def collect(
     activity: list[Activity] = []
     markers: list[UsageEvent] = []
     parts: list[_Part] = []
+    thread_types: dict[tuple[str, str, str | None], str] = {}
+    detail = name_detail(config, git, excluded)
     for name in names:
         adapter = registry.get(name)
         if adapter is None:
@@ -275,7 +341,8 @@ def collect(
         if callable(bind):
             bind(state, now)
         try:
-            _read_sources(adapter, name, sources, state, report, adapter_events)
+            wants_detail = detail if getattr(adapter, "work_activity", True) else None
+            _read_sources(adapter, name, sources, state, report, adapter_events, wants_detail)
         finally:
             if callable(bind):
                 bind(None, None)
@@ -301,7 +368,7 @@ def collect(
         markers.extend(m for m in adapter_markers if not _excluded(m.cwd, excluded))
         if getattr(adapter, "work_activity", True):
             # An adapter that yields thread events for active time only (no tool categories) says so.
-            parts.extend(_work_parts(thread_events, adapter_usage, copy_of, position, report))
+            parts.extend(_work_parts(thread_events, adapter_usage, copy_of, position, report, thread_types))
     if selection.session is not None:
         wanted = selection.session
         # A record holds a session's full totals, so naming a child session (a
@@ -341,6 +408,8 @@ def collect(
     anchors: dict[tuple[str, str, date, str | None], tuple[tuple[datetime, str], ContractRecord]] = {}
     #: The same groups -> the repositories of all their buckets (the level is the lowest of theirs).
     group_repos: dict[tuple[str, str, date, str | None], set[str | None]] = {}
+    #: The same groups -> (working directory, start, end) of each bucket, where level commits looks for commits.
+    group_windows: dict[tuple[str, str, date, str | None], list[tuple[str | None, datetime, datetime]]] = {}
     for bucket in buckets:
         record = enricher.record(bucket)
         try:
@@ -355,9 +424,30 @@ def collect(
             anchors[group] = (rank, record)
         repo = (record.to_wire().get("attribution") or {}).get("repo")
         group_repos.setdefault(group, set()).add(repo if isinstance(repo, str) else None)
+        group_windows.setdefault(group, []).append((bucket.cwd, bucket.started_at, bucket.ended_at))
+
+    def commits_for(group: tuple[str, str, date, str | None]) -> tuple[CommitDetail, ...]:
+        if git is None:
+            return ()
+        found: dict[str, CommitDetail] = {}
+        for cwd, start, end in group_windows.get(group, ()):
+            if cwd and not _excluded(cwd, excluded):
+                for commit in git.commit_log(cwd, start, end):
+                    found.setdefault(commit.sha, commit)
+        return tuple(sorted(found.values(), key=lambda c: (c.committed_at or "", c.sha)))
+
     try:
         work = build_activity(
-            config, parts, events, issues, {k: v[1] for k, v in anchors.items()}, reports, now, group_repos
+            config,
+            parts,
+            events,
+            issues,
+            {k: v[1] for k, v in anchors.items()},
+            reports,
+            now,
+            group_repos,
+            thread_types=thread_types,
+            commits_for=commits_for,
         )
     except Exception:  # work activity must never break the usage push
         work = []
@@ -381,6 +471,7 @@ def _work_parts(
     copy_of: Sequence[int | None],
     position: Mapping[int, int],
     report: SourceReport,
+    thread_types: dict[tuple[str, str, str | None], str] | None = None,
 ) -> list[_Part]:
     """The runs, pieces and spawns of every thread, each given to the collected event that owns it.
 
@@ -393,8 +484,10 @@ def _work_parts(
     except Exception:  # work activity must never break the usage push
         report.notes.append("work activity could not be summarised this time (nothing of it is sent)")
         return out
-    for (_tool, _session, thread), work in threads:
+    for (tool, session, thread), work in threads:
         report.activity_unplaced_runs += work.unplaced_runs
+        if thread_types is not None and work.agent_type is not None and thread is not None:
+            thread_types[(tool, session, thread)] = work.agent_type
 
         def collected(index: int) -> int | None:
             target = copy_of[index]
@@ -421,8 +514,15 @@ def build_activity(
     reports: Mapping[str, SourceReport],
     now: datetime,
     group_repos: Mapping[tuple[str, str, date, str | None], set[str | None]] | None = None,
+    *,
+    thread_types: Mapping[tuple[str, str, str | None], str] | None = None,
+    commits_for: Callable[[tuple[str, str, date, str | None]], tuple[CommitDetail, ...]] | None = None,
 ) -> list[ActivityRecord]:
-    """One activity record per session, thread, UTC day and issue segment that has work and an anchor record."""
+    """One activity record per session, thread, UTC day and issue segment that has work and an anchor record.
+
+    At level ``names`` the record also carries the group's allow-listed names (only what the adapters
+    kept), at level ``commits`` a main thread's record also the commits *commits_for* finds for its group.
+    """
     groups: dict[tuple[str, str, str | None, date, str | None], GroupWork] = {}
     for part in parts:
         event = events[part.event]
@@ -457,6 +557,18 @@ def build_activity(
         start = datetime(day.year, day.month, day.day, tzinfo=UTC)
         window = ((start - timedelta(days=1)).timestamp(), min(start + timedelta(days=2), now).timestamp())
         summary = summarise(group, window)
+        named: dict[str, Any] = {}
+        if reaches(level, NAMES):
+            names = summarise_names(group)
+            named = {
+                "mcp_servers": names.mcp_servers,
+                "commands": names.commands,
+                "files": names.files,
+                "files_outside": names.files_outside,
+                "agent_type": (thread_types or {}).get((tool, session, thread)) if thread is not None else None,
+            }
+            if reaches(level, COMMITS) and thread is None:
+                named["commits"] = commits_for((tool, session, day, issue)) if commits_for is not None else ()
         record = ActivityRecord(
             idempotency_key=activity_key(tool, wire_session, thread_id, day, issue),
             usage_key=anchor.idempotency_key,
@@ -474,6 +586,7 @@ def build_activity(
             test_runs=(summary.test_runs, summary.test_failed),
             timeline=summary.timeline,
             on_behalf_of=config.on_behalf_of,
+            **named,
         )
         try:
             record.to_wire()
@@ -1055,6 +1168,16 @@ def select_activity(
     return out
 
 
+def within_levels(record: ActivityRecord, taken: Sequence[str] | None) -> ActivityRecord:
+    """*record* at the highest level up to its own that the server takes (*taken*; ``None``: any)."""
+    if not taken or record.level in taken:
+        return record
+    for level in reversed(LEVELS[1 : LEVELS.index(record.level)]):
+        if level in taken:
+            return dataclasses.replace(record, level=level)
+    return dataclasses.replace(record, level=COUNTS)
+
+
 def deliver_activity(
     records: Sequence[ActivityRecord], sink: Sink, state: State | None, *, retry_rejected: bool = False
 ) -> ActivityDelivery:
@@ -1065,7 +1188,6 @@ def deliver_activity(
         return summary
     ledger = state if (state is not None and sink.records_state) else None
     try:
-        wires = [r.to_wire() for r in records]
         supported = getattr(sink, "activity_supported", None)
         summary.supported = bool(supported()) if callable(supported) else True
         if ledger is not None:
@@ -1074,6 +1196,9 @@ def deliver_activity(
             ledger.commit()
         if not summary.supported:
             return summary
+        info = getattr(sink, "activity_info", None)
+        taken = getattr(info(), "levels", None) if callable(info) else None
+        wires = [within_levels(r, taken).to_wire() for r in records]
         if ledger is None:
             to_send = wires
         else:

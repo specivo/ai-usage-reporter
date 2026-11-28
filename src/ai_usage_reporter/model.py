@@ -12,7 +12,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ai_usage_reporter.activity_names import NameDetail
 
 #: The token classes of the contract, in its order.
 TOKEN_CLASSES: tuple[str, ...] = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read", "reasoning")
@@ -114,6 +117,9 @@ class SourceFile:
     priority: int = 0
     stats: ParseStats = field(default_factory=ParseStats)
     companions: tuple[Path, ...] = ()
+    #: What the adapter may keep for work activity level ``names`` (``None``: nothing; see
+    #: :class:`ai_usage_reporter.activity_names.NameDetail`). Set by the pipeline before parsing.
+    detail: NameDetail | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +233,8 @@ THREAD_EVENT_KINDS = (PROMPT, MODEL, TOOL_START, TOOL_END, TURN_END)
 #: A thread event that is no moment of work: the thread started a subagent (work activity only).
 #: Active time never sees it (see :func:`ai_usage_reporter.activity.timed_events`).
 SPAWN = "spawn"
+#: The ``names`` level fields of a :class:`ThreadEvent` (cached only when set).
+_NAMES_DETAIL = frozenset({"commands", "mcp_server", "named_files", "agent_type"})
 #: Marks a :class:`ThreadEvent` in the parse cache, next to the usage events.
 _THREAD_CACHE_TAG = "thread_event"
 
@@ -271,10 +279,21 @@ class ThreadEvent:
     lines_removed: int = 0
     files: tuple[str, ...] = ()
     spawns: bool = False
+    #: Level ``names`` detail (see :mod:`ai_usage_reporter.activity_names`), kept only when the session's
+    #: repository allows that level and already reduced to allow-listed values: the command names of a
+    #: shell run (``other`` for any program not on the list), the MCP server of an MCP call, the edited
+    #: files as (file hash, repository-relative path, lines added, lines removed), and the subagent type
+    #: of the thread. Empty for every other session, so nothing of it is cached for them.
+    commands: tuple[str, ...] = ()
+    mcp_server: str | None = None
+    named_files: tuple[tuple[str, str, int, int], ...] = ()
+    agent_type: str | None = None
 
     def to_cache(self) -> dict[str, Any]:
-        """A JSON-able form for the local parse cache (never sent anywhere)."""
-        data: dict[str, Any] = {f.name: getattr(self, f.name) for f in fields(self)}
+        """A JSON-able form for the local parse cache (never sent anywhere); empty ``names`` detail is left out."""
+        data: dict[str, Any] = {
+            f.name: getattr(self, f.name) for f in fields(self) if f.name not in _NAMES_DETAIL or getattr(self, f.name)
+        }
         data["timestamp"] = self.timestamp.isoformat()
         data[_THREAD_CACHE_TAG] = True
         return data
@@ -285,6 +304,14 @@ class ThreadEvent:
         values["timestamp"] = datetime.fromisoformat(values["timestamp"])
         if "files" in values:
             values["files"] = tuple(str(v) for v in values["files"] or ())
+        if "commands" in values:
+            values["commands"] = tuple(str(v) for v in values["commands"] or ())
+        if "named_files" in values:
+            values["named_files"] = tuple(
+                (str(f[0]), str(f[1]), int(f[2]), int(f[3]))
+                for f in values["named_files"] or ()
+                if isinstance(f, list | tuple) and len(f) == 4
+            )
         return cls(**values)
 
 

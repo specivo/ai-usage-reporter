@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -28,7 +29,7 @@ from typing import Any, TextIO
 
 from ai_usage_reporter import CONTRACT_VERSION, __version__
 from ai_usage_reporter import schedule as schedules
-from ai_usage_reporter.activity_record import ACTIVITY_SCHEMA, BUILT_LEVEL, LEVELS
+from ai_usage_reporter.activity_record import ACTIVITY_SCHEMA, LEVELS
 from ai_usage_reporter.adapters import Registry, load_adapters
 from ai_usage_reporter.adapters._jsonl import zstd_available
 from ai_usage_reporter.apikey import KeyFileError, keyring_available, resolve_api_key, store_api_key
@@ -687,25 +688,32 @@ def _print_activity_settings(config: Config, collected: Collected, args: argpars
     unknown = config.activity_level_for(None)
     print(f"work activity: level {config.activity_level} (sessions without a known repository: {unknown})")
     for pattern, level in config.activity_repos.items():
-        print(f"  repositories {pattern}: {level}")
-    configured = {config.activity_level, *config.activity_repos.values()}
-    higher = sorted((lv for lv in configured if LEVELS.index(lv) > LEVELS.index(BUILT_LEVEL)), key=LEVELS.index)
-    if higher:
+        line = f"  repositories {pattern}: {level}"
+        if LEVELS.index(level) > LEVELS.index(config.activity_level):
+            line += f" (warning: more than the global level {config.activity_level})"
+        print(line)
+    if config.activity_extra_commands:
+        print(f"  extra command names: {', '.join(config.activity_extra_commands)}")
+    configured = (config.activity_level, *config.activity_repos.values())
+    no_git = getattr(args, "no_git", False) or not config.git_enrichment
+    if no_git and any(LEVELS.index(lv) >= LEVELS.index("names") for lv in configured):
         print(
-            f"  note: level {', '.join(higher)} is not built yet; those sessions send {BUILT_LEVEL} records"
-            " (no names, commands, paths or commits)"
+            "  note: levels names and commits need git (repository, top level, commits); with git off the records"
+            " hold no names, paths or commits"
         )
     if config.activity_repos and (getattr(args, "no_git", False) or not config.git_enrichment):
         print(
             "  note: git enrichment is off, so sessions of tools that do not log their repository (Claude Code)"
             f" have no known repository and get {unknown}"
         )
+    by_level: dict[str, Counter[str]] = {}
+    for record in collected.activity:
+        by_level.setdefault(record.tool, Counter())[record.level] += 1
     for report in collected.reports.values():
         if report.activity_records or report.activity_off:
-            print(
-                f"  {report.name}: {report.activity_records} records at {BUILT_LEVEL},"
-                f" {report.activity_off} left out (level off)"
-            )
+            levels = by_level.get(report.name, Counter())
+            built = ", ".join(f"{levels[lv]} at {lv}" for lv in LEVELS if levels[lv]) or "0 records"
+            print(f"  {report.name}: {built}, {report.activity_off} left out (level off)")
     return 0
 
 

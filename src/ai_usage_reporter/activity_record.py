@@ -1,13 +1,11 @@
 """The work activity record (``specivo.agent-activity.v1``) and its only serializer.
 
 **Privacy is enforced here**, as for usage records (:mod:`ai_usage_reporter.record`).
-:class:`ActivityRecord` has exactly the contract's fields of the levels this
-reporter builds (any level and ``counts``): keys, the tool, the session id
-(opaque), the UTC day, a hashed thread id, counts, seconds and a labelled
-timeline. There is no field that could hold a name, a command, a path or a
-commit: the ``names`` and ``commits`` properties of the contract are not built
-at all, so a record can never carry a key above its level (the server rejects
-such a record, even for a ``null`` value).
+:class:`ActivityRecord` has exactly the contract's fields: keys, the tool, the
+session id (opaque), the UTC day, a hashed thread id, counts, seconds and a
+labelled timeline (level ``counts``); MCP server names, command names, edited
+files by repository-relative path, the number of files not named and the
+subagent type (level ``names``); commits (level ``commits``).
 
 :meth:`ActivityRecord.to_wire` builds the JSON object field by field and checks
 every value against the contract: categories from the fixed list, counts within
@@ -16,8 +14,13 @@ within 24 hours of the day and not in the future (segments that break a rule are
 left out). A required value that does not fit raises :class:`ActivityRecordError`.
 
 **Levels** (:data:`LEVELS`): ``off`` (nothing is sent), ``counts``, ``names``,
-``commits``. This reporter builds ``counts`` records; a higher configured level
-is accepted and sends ``counts``.
+``commits``. A property of a level above the record's is **never built**, even
+when the record object holds its values (the server rejects such a key, even
+for ``null``). The ``names`` values are checked once more against the
+allow-lists of :mod:`ai_usage_reporter.activity_names` (a server, command or
+subagent type that is not allowed becomes ``other``, a path that is not safe is
+counted in ``files_outside``), and commit subjects and branches are cleaned
+again, so nothing that slipped past an adapter can be sent.
 """
 
 from __future__ import annotations
@@ -28,8 +31,25 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from ai_usage_reporter.activity_names import (
+    AGENT_TYPE,
+    COMMAND_NAME,
+    GIT_VERBS,
+    OTHER,
+    SLUG,
+    clean_subject,
+    looks_secret,
+    safe_relative_path,
+)
 from ai_usage_reporter.record import SPAN_DAY_MARGIN, canonical_json, opaque_session_id
-from ai_usage_reporter.work_activity import ACTIVITY_VERSION, CATEGORIES, MAX_TIMELINE
+from ai_usage_reporter.work_activity import (
+    ACTIVITY_VERSION,
+    CATEGORIES,
+    MAX_COMMANDS,
+    MAX_FILES,
+    MAX_MCP_SERVERS,
+    MAX_TIMELINE,
+)
 
 #: The contract version of activity batches.
 ACTIVITY_SCHEMA = "specivo.agent-activity.v1"
@@ -37,16 +57,22 @@ ACTIVITY_SCHEMA = "specivo.agent-activity.v1"
 LEVELS: tuple[str, ...] = ("off", "counts", "names", "commits")
 OFF = "off"
 COUNTS = "counts"
-#: The highest level this reporter builds; a higher configured level sends this.
-BUILT_LEVEL = COUNTS
+NAMES = "names"
+COMMITS = "commits"
+#: The highest level this reporter builds.
+BUILT_LEVEL = COMMITS
 DEFAULT_LEVEL = COUNTS
 THREAD_KINDS = ("main", "subagent")
 MAX_COUNT = 10**9
+MAX_COMMITS = 100
 
 _KEY = re.compile(r"^[\x21-\x7e]{1,128}$")
 _TOOL = re.compile(r"^[a-z0-9][a-z0-9-]{1,49}$")
 _THREAD = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_COMMITTED_AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+_BRANCH_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 
 
 class ActivityRecordError(ValueError):
@@ -56,6 +82,21 @@ class ActivityRecordError(ValueError):
 def lowest_level(*levels: str) -> str:
     """The least revealing of *levels*."""
     return min(levels, key=LEVELS.index)
+
+
+def reaches(level: str, wanted: str) -> bool:
+    """Whether *level* sends everything of *wanted* (``names`` reaches ``counts``)."""
+    return level in LEVELS and LEVELS.index(level) >= LEVELS.index(wanted)
+
+
+@dataclass(frozen=True, slots=True)
+class CommitDetail:
+    """One commit of a ``commits`` record: full SHA, branch, commit time (``...Z``) and subject line."""
+
+    sha: str
+    branch: str | None = None
+    committed_at: str | None = None
+    subject: str | None = None
 
 
 def thread_hash(tool: str, session_id: str, thread: str) -> str:
@@ -97,9 +138,18 @@ class ActivityRecord:
     #: (start, end, category) in whole POSIX seconds.
     timeline: tuple[tuple[int, int, str], ...] | None = None
     on_behalf_of: str | None = None
+    #: Level ``names``: (server, runs, seconds), (name, runs, failed), (path, edits, added, removed),
+    #: files not named, and the subagent type.
+    mcp_servers: tuple[tuple[str, int, int], ...] | None = None
+    commands: tuple[tuple[str, int, int], ...] | None = None
+    files: tuple[tuple[str, int, int, int], ...] | None = None
+    files_outside: int | None = None
+    agent_type: str | None = None
+    #: Level ``commits``.
+    commits: tuple[CommitDetail, ...] | None = None
 
-    def to_wire(self) -> dict[str, Any]:
-        return to_wire(self)
+    def to_wire(self, now: datetime | None = None) -> dict[str, Any]:
+        return to_wire(self, now)
 
     def payload_hash(self) -> str:
         return hashlib.sha256(canonical_json(self.to_wire()).encode()).hexdigest()
@@ -145,8 +195,8 @@ def to_wire(record: ActivityRecord, now: datetime | None = None) -> dict[str, An
     session = opaque_session_id(record.session_id) if record.session_id else ""
     if not 1 <= len(session) <= 200:
         raise ActivityRecordError("session_id is empty or too long")
-    if record.level != COUNTS:
-        raise ActivityRecordError("this reporter builds counts records only")
+    if record.level not in (COUNTS, NAMES, COMMITS):
+        raise ActivityRecordError("unknown level")
     if isinstance(record.activity_version, bool) or record.activity_version != ACTIVITY_VERSION:
         raise ActivityRecordError("activity_version must be 1")
     categories: dict[str, dict[str, int]] = {}
@@ -183,7 +233,104 @@ def to_wire(record: ActivityRecord, now: datetime | None = None) -> dict[str, An
         wire["test_runs"] = {"count": runs, "failed": failed}
     if record.timeline is not None:
         wire["timeline"] = _timeline(record, now)
+    if reaches(record.level, NAMES):
+        wire.update(_names(record))
+    if reaches(record.level, COMMITS) and record.commits is not None:
+        wire["commits"] = _commits(record.commits)
     behalf = record.on_behalf_of
     if behalf is not None and not _CONTROL.search(behalf) and 1 <= len(behalf) <= 255:
         wire["on_behalf_of"] = behalf
     return wire
+
+
+def _merge(entries: dict[str, list[int]], name: str, values: tuple[int, ...]) -> None:
+    current = entries.setdefault(name, [0] * len(values))
+    for index, value in enumerate(values):
+        current[index] = min(MAX_COUNT, current[index] + value)
+
+
+def _limited(entries: dict[str, list[int]], limit: int) -> list[tuple[str, list[int]]]:
+    ordered = sorted(entries.items(), key=lambda item: (-item[1][0], item[0]))
+    if len(ordered) <= limit:
+        return ordered
+    kept = [item for item in ordered if item[0] != OTHER][: limit - 1]
+    names = {name for name, _ in kept}
+    joined = [0] * len(ordered[0][1])
+    for name, values in ordered:
+        if name not in names:
+            joined = [min(MAX_COUNT, a + b) for a, b in zip(joined, values, strict=True)]
+    kept.append((OTHER, joined))
+    return sorted(kept, key=lambda item: (-item[1][0], item[0]))
+
+
+def _command(name: object) -> str:
+    """*name* when it is an allowed command name (``git`` with an allowed verb), else ``other``."""
+    if not isinstance(name, str):
+        return OTHER
+    program, _, verb = name.partition(" ")
+    if not COMMAND_NAME.match(program) or (verb and (program != "git" or verb not in GIT_VERBS)):
+        return OTHER
+    return name
+
+
+def _names(record: ActivityRecord) -> dict[str, Any]:
+    """The ``names`` properties, every value checked again against the allow-lists."""
+    servers: dict[str, list[int]] = {}
+    for server, runs, seconds in record.mcp_servers or ():
+        name = server if isinstance(server, str) and SLUG.match(server) else OTHER
+        _merge(servers, name, (_count(runs, "count"), _count(seconds, "seconds")))
+    commands: dict[str, list[int]] = {}
+    for command, runs, failed in record.commands or ():
+        if _count(failed, "failed") > _count(runs, "count"):
+            raise ActivityRecordError("commands.failed is more than commands.count")
+        _merge(commands, _command(command), (runs, failed))
+    files: dict[str, list[int]] = {}
+    outside = _count(record.files_outside or 0, "files_outside")
+    for path, edits, added, removed in record.files or ():
+        safe = safe_relative_path(path)
+        if safe is None:
+            outside += 1
+            continue
+        _merge(files, safe, (_count(edits, "edits"), _count(added, "added"), _count(removed, "removed")))
+    kept = sorted(files.items(), key=lambda item: (-item[1][0], item[0]))
+    outside += max(0, len(kept) - MAX_FILES)
+    out: dict[str, Any] = {
+        "mcp_servers": [
+            {"server": name, "count": v[0], "seconds": v[1]} for name, v in _limited(servers, MAX_MCP_SERVERS)
+        ],
+        "commands": [{"name": name, "count": v[0], "failed": v[1]} for name, v in _limited(commands, MAX_COMMANDS)],
+        "files": [{"path": path, "edits": v[0], "added": v[1], "removed": v[2]} for path, v in kept[:MAX_FILES]],
+        "files_outside": min(MAX_COUNT, outside),
+    }
+    if record.agent_type is not None:
+        out["agent_type"] = record.agent_type if AGENT_TYPE.match(record.agent_type) else OTHER
+    return out
+
+
+def _commits(commits: tuple[CommitDetail, ...]) -> list[dict[str, str]]:
+    """The ``commits`` property: each SHA once, at most 100, branch and subject cleaned again."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for commit in commits:
+        sha = commit.sha.lower() if isinstance(commit.sha, str) else ""
+        if not _SHA.match(sha) or sha in seen:
+            continue
+        seen.add(sha)
+        item = {"sha": sha}
+        branch = commit.branch
+        if (
+            isinstance(branch, str)
+            and 1 <= len(branch) <= 255
+            and not _BRANCH_UNSAFE.search(branch)
+            and not looks_secret(branch)
+        ):
+            item["branch"] = branch
+        subject = clean_subject(commit.subject)
+        if subject is not None:
+            item["subject"] = subject
+        if isinstance(commit.committed_at, str) and _COMMITTED_AT.match(commit.committed_at):
+            item["committed_at"] = commit.committed_at
+        out.append(item)
+        if len(out) == MAX_COMMITS:
+            break
+    return out

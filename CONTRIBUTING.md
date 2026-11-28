@@ -93,6 +93,13 @@ class Adapter(Protocol):
       tool's input and result in memory for this and keep nothing else of them: no command, path,
       patch or output may enter an event. A subagent started without a tool run is a `spawn` event
       (active time ignores it).
+- [ ] For the work activity levels `names` and `commits`: only when `src.detail` is set and
+      `src.detail.allows(cwd, repo_url)` is true for the session, add the allow-listed names to the
+      tool call's events: `commands` from `command_names` or `argv_command_names` with
+      `src.detail.commands`, `mcp_server` from `mcp_server_name`, `named_files` as (file hash,
+      `src.detail.paths.relative(cwd, path)`, lines added, lines removed) for paths that resolve,
+      and the thread's `agent_type` from `agent_type_name`. Never keep a raw command, path or name:
+      only the values these functions return (`ai_usage_reporter.activity_names`).
 - [ ] Bump `parser_version` whenever parsing changes; the reporter then parses every file of the
       adapter again.
 
