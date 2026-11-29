@@ -1,5 +1,5 @@
 {
-  "$comment": "What a Specivo server answers to each example, sent on 2026-11-06 by the account 'reporter-bot' after it sent two usage records (tool claude-code, session_id example-session, usage_date 2026-11-05): 'example-usage-anchor' for itself and 'example-usage-teammate' on behalf of 'example-teammate', who is an active member of the project that entry is attributed to. 'reporter-bot' may log AI usage, also for others, there. Invalid examples: whether the batch passes batch.schema.json, and for each record whether it passes record.schema.json and the error the server gives (code and field).",
+  "$comment": "What a Specivo server answers to each example, sent on 2026-11-06 by the account 'reporter-bot' after it sent two usage records (tool claude-code, session_id example-session, usage_date 2026-11-05, model claude-sonnet-4-5, tokens input 1000 and output 200, no other class): 'example-usage-anchor' for itself and 'example-usage-teammate' on behalf of 'example-teammate', who is an active member of the project that entry is attributed to. 'reporter-bot' may log AI usage, also for others, there. Invalid examples: whether the batch passes batch.schema.json, and for each record whether it passes record.schema.json and the error the server gives (code and field). A record outcome with \"needs_usage\": true breaks only the rule that compares models with the stored usage records: it passes the schema and the record rules, and only a server holding those usage records rejects it.",
   "valid": {
     "minimal.json": [
       {
@@ -26,6 +26,12 @@
       }
     ],
     "on-behalf.json": [
+      {
+        "status": "created",
+        "error": null
+      }
+    ],
+    "thread-fields.json": [
       {
         "status": "created",
         "error": null
@@ -122,6 +128,48 @@
       "schema_valid": false,
       "http_status": 400,
       "code": "invalid_batch"
+    },
+    "thread-field-errors.json": {
+      "schema_valid": false,
+      "records": [
+        {
+          "schema_valid": false,
+          "code": "invalid_record",
+          "field": "active_seconds"
+        },
+        {
+          "schema_valid": false,
+          "code": "invalid_record",
+          "field": "parent_thread"
+        },
+        {
+          "schema_valid": true,
+          "code": "invalid_record",
+          "field": "parent_thread"
+        },
+        {
+          "schema_valid": true,
+          "code": "invalid_record",
+          "field": "models.1.model"
+        },
+        {
+          "schema_valid": false,
+          "code": "invalid_record",
+          "field": "models"
+        },
+        {
+          "schema_valid": true,
+          "code": "invalid_record",
+          "field": "models.0",
+          "needs_usage": true
+        },
+        {
+          "schema_valid": true,
+          "code": "invalid_record",
+          "field": "models.0",
+          "needs_usage": true
+        }
+      ]
     }
   }
 }

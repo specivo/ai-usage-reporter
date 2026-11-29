@@ -24,7 +24,11 @@ The inherited tests check that:
 - the work activity records are valid against the vendored
   ``specivo.agent-activity.v1`` schema and the server's rules, carry no key above
   their level, are sent after the usage records with the same API key, and are
-  not sent again when unchanged; no canary reaches them or their ledger.
+  not sent again when unchanged; no canary reaches them or their ledger;
+- the threads' ``active_seconds`` add up to the usage records' of each group
+  (session, day and issue segment), and their ``models`` never exceed the usage
+  records of the same session, day, segment and model (the server's totals rule);
+- a server that lists none of the optional activity fields gets none of them.
 
 Nothing here needs pytest; the tests are plain ``assert`` methods.
 """
@@ -93,7 +97,7 @@ ACTIVITY_LEVEL_FIELDS: dict[str, frozenset[str]] = {
     ),
     "counts": frozenset(
         {"thread", "thread_kind", "categories", "files_changed", "lines_added", "lines_removed", "subagents_spawned",
-         "test_runs", "timeline"}
+         "test_runs", "timeline", "active_seconds", "parent_thread", "models"}
     ),
     "names": frozenset({"mcp_servers", "commands", "files", "files_outside", "agent_type"}),
     "commits": frozenset({"commits"}),
@@ -113,6 +117,15 @@ def activity_rule_errors(record: Mapping[str, Any]) -> list[str]:
     test_runs = record.get("test_runs")
     if isinstance(test_runs, dict) and test_runs.get("failed", 0) > test_runs.get("count", 0):
         errors.append("test_runs.failed")
+    parent = record.get("parent_thread")
+    if parent is not None and parent == record.get("thread"):
+        errors.append("parent_thread")
+    seen: set[object] = set()
+    for index, item in enumerate(record.get("models") or ()):
+        model_name = item.get("model") if isinstance(item, dict) else None
+        if model_name in seen:
+            errors.append(f"models.{index}.model")
+        seen.add(model_name)
     timeline = record.get("timeline") or []
     day = datetime.fromisoformat(str(record["usage_date"])).replace(tzinfo=UTC)
     low, high = day - timedelta(days=1), min(day + timedelta(days=2), datetime.now(UTC))
@@ -123,6 +136,48 @@ def activity_rule_errors(record: Mapping[str, Any]) -> list[str]:
         if not start < end or start < low or end > high or (previous_end is not None and start < previous_end):
             errors.append(f"timeline.{index}")
         previous_end = end
+    return errors
+
+
+def thread_total_errors(
+    activity: Sequence[Mapping[str, Any]], usage: Sequence[Mapping[str, Any]], group_of: Mapping[str, Any]
+) -> list[str]:
+    """Where *activity* breaks the totals against the *usage* records it goes with (both as sent).
+
+    *group_of* maps each usage record's key to its group (session, day and issue segment; see
+    :attr:`~ai_usage_reporter.pipeline.Collected.usage_groups`); an activity record's group is its anchor's.
+    Per group the threads' ``active_seconds`` must add up to the usage records' (when every record carries
+    it), and per group and model the threads' tokens of each class must not exceed the usage records' (the
+    server's totals rule is per day across segments, so this is stricter). Each error names the group and
+    what is wrong, never a value.
+    """
+    by_key = {u["idempotency_key"]: u for u in usage}
+    errors: list[str] = []
+    groups: dict[Any, list[Mapping[str, Any]]] = {}
+    for record in activity:
+        anchor = by_key.get(record["usage_key"])
+        if anchor is None:
+            errors.append(f"{record['usage_key']}: no usage record")
+            continue
+        groups.setdefault(group_of[anchor["idempotency_key"]], []).append(record)
+    for group, records in groups.items():
+        members = [u for u in usage if group_of.get(u["idempotency_key"]) == group]
+        if all("active_seconds" in r for r in records) and all("active_seconds" in u for u in members):
+            if sum(r["active_seconds"] for r in records) != sum(u["active_seconds"] for u in members):
+                errors.append(f"{group}: active_seconds do not add up")
+        totals: dict[tuple[str, str], int] = {}
+        for record in members:
+            for tokens in (record.get("tokens") or {}, record.get("long_context_tokens") or {}):
+                for kind, number in tokens.items():
+                    totals[(record["model"], kind)] = totals.get((record["model"], kind), 0) + number
+        spent: dict[tuple[str, str], int] = {}
+        for record in records:
+            for item in record.get("models") or ():
+                for kind, number in item["tokens"].items():
+                    spent[(item["model"], kind)] = spent.get((item["model"], kind), 0) + number
+        for key, number in spent.items():
+            if number > totals.get(key, 0):
+                errors.append(f"{group}: models {key[0]} {key[1]} above the usage records")
     return errors
 
 
@@ -174,20 +229,29 @@ ACTIVITY_INFO = {
     "rate_limit": {"requests": 60, "window_seconds": 60}, "server_time": "2026-01-01T00:00:00Z",
     "levels": ["counts", "names", "commits"],
     "categories": ["read", "search", "edit", "shell", "test", "git", "web", "subagent", "mcp", "other"],
+    "limits": {"timeline": 300, "mcp_servers": 50, "commands": 100, "files": 200, "commits": 100, "models": 20},
+    "optional_fields": ["active_seconds", "parent_thread", "models"],
+}  # fmt: skip
+#: The answer of a server of the contract's first revision: no optional fields.
+ACTIVITY_INFO_FIRST_REVISION = {
+    **ACTIVITY_INFO,
     "limits": {"timeline": 300, "mcp_servers": 50, "commands": 100, "files": 200, "commits": 100},
     "optional_fields": [],
-}  # fmt: skip
+}
 
 
 class _Fake:
     """A Specivo server that accepts everything (usage and work activity) and keeps the request bodies."""
 
-    def __init__(self) -> None:
+    def __init__(self, activity_info: Mapping[str, Any] | None = None) -> None:
         self.bodies: list[bytes] = []
         self.activity_bodies: list[bytes] = []
         self.keys: set[str] = set()
+        self.activity_info = activity_info or ACTIVITY_INFO
+        self.headers: list[Mapping[str, str]] = []
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> HttpResponse:
+        self.headers.append(dict(headers))
         if url.endswith("/agent-activity/ingest"):
             return self._activity(method, body)
         if method == "GET":
@@ -210,7 +274,7 @@ class _Fake:
 
     def _activity(self, method: str, body: bytes | None) -> HttpResponse:
         if method == "GET":
-            return HttpResponse(200, {}, json.dumps(ACTIVITY_INFO).encode())
+            return HttpResponse(200, {}, json.dumps(self.activity_info).encode())
         assert body is not None
         self.activity_bodies.append(body)
         records = json.loads(body)["records"]
@@ -313,6 +377,31 @@ class AdapterConformance:
             assert first.sent == len(collected.activity) and not first.errors
             again = deliver_activity(self.collect(home, state).activity, sink, state)
             assert again.sent == 0 and again.skipped_unchanged == len(collected.activity)
+
+    def test_thread_fields_add_up_to_the_usage_records(self) -> None:
+        tmp, home = self.copy_home()
+        with tmp:
+            collected = self.collect(home)
+        usage = [r.to_wire() for r in collected.records]
+        activity = [r.to_wire() for r in collected.activity]
+        errors = thread_total_errors(activity, usage, collected.usage_groups)
+        assert not errors, f"thread fields break the totals: {errors}"
+        for wire in activity:
+            models = [item["model"] for item in wire.get("models") or ()]
+            assert models == sorted(models), "models are not sorted by model"
+
+    def test_a_server_listing_no_thread_fields_gets_none(self) -> None:
+        tmp, home = self.copy_home()
+        with tmp, State.in_memory() as state:
+            collected = self.collect(home, state)
+            fake = _Fake(ACTIVITY_INFO_FIRST_REVISION)
+            sink = SpecivoSink("https://specivo.invalid", "spv_test", transport=fake, sleep=lambda s: None)
+            deliver(collected.records, sink, state)
+            deliver_activity(collected.activity, sink, state)
+            sent = [r for body in fake.activity_bodies for r in json.loads(body)["records"]]
+            assert len(sent) == len(collected.activity)
+            assert not any(name in r for r in sent for name in ("active_seconds", "parent_thread", "models"))
+            assert all(h.get("X-Agent-Background") == "1" for h in fake.headers), "a request is not a background call"
 
     def test_idempotent_reparse(self) -> None:
         tmp, home = self.copy_home()

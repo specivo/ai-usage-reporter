@@ -61,6 +61,7 @@ from ai_usage_reporter.pipeline import (
     collect,
     deliver,
     deliver_activity,
+    gate_activity_like_last_push,
     gate_like_last_push,
     native_sources,
     select_activity,
@@ -399,7 +400,8 @@ def _would_send_activity(
     """The activity records a push would send now, assuming the usage records it sends are accepted."""
     # As a push does: each record at the highest level the server took at the last push.
     taken = activity_known_levels(state)
-    wires = [within_levels(r, taken).to_wire() for r in collected.activity]
+    # And without the optional fields the server did not list then.
+    wires = gate_activity_like_last_push([within_levels(r, taken).to_wire() for r in collected.activity], state)
     summary = ActivityDelivery(records=len(wires))
     if not everything and wires and activity_known_unsupported(state):
         summary.supported = False
@@ -663,6 +665,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print("  work activity: the server takes none (no activity endpoint); none is sent")
             else:
                 print(f"  work activity: takes {ACTIVITY_SCHEMA} at levels {', '.join(activity_info.levels)}")
+                listed = sorted(activity_info.optional_fields)
+                print(
+                    "  work activity thread fields: "
+                    + (", ".join(listed) if listed else "none (the server is older; they are left out)")
+                )
         except SinkError as exc:
             print(f"server: {exc}")
             problems += 1

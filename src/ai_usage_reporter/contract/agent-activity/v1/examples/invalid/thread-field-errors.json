@@ -1,0 +1,439 @@
+{
+  "schema": "specivo.agent-activity.v1",
+  "client": {
+    "name": "ai-usage-reporter",
+    "version": "1.4.0"
+  },
+  "records": [
+    {
+      "idempotency_key": "example-activity-active-seconds-too-high",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "active_seconds": 10000001
+    },
+    {
+      "idempotency_key": "example-activity-parent-thread-not-a-hash",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "parent_thread": "../main"
+    },
+    {
+      "idempotency_key": "example-activity-parent-thread-is-itself",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "parent_thread": "b7c1e09a4f2d6e83"
+    },
+    {
+      "idempotency_key": "example-activity-model-twice",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "models": [
+        {
+          "model": "claude-sonnet-4-5",
+          "requests": 1,
+          "tokens": {
+            "input": 10,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "claude-sonnet-4-5",
+          "requests": 1,
+          "tokens": {
+            "input": 0,
+            "output": 10,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        }
+      ]
+    },
+    {
+      "idempotency_key": "example-activity-too-many-models",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "models": [
+        {
+          "model": "lab-model-0",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-1",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-2",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-3",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-4",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-5",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-6",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-7",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-8",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-9",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-10",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-11",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-12",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-13",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-14",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-15",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-16",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-17",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-18",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-19",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        },
+        {
+          "model": "lab-model-20",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        }
+      ]
+    },
+    {
+      "idempotency_key": "example-activity-models-above-usage",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "models": [
+        {
+          "model": "claude-sonnet-4-5",
+          "requests": 2,
+          "tokens": {
+            "input": 600,
+            "output": 500,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        }
+      ]
+    },
+    {
+      "idempotency_key": "example-activity-model-without-usage",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "models": [
+        {
+          "model": "lab-model-unreported",
+          "requests": 1,
+          "tokens": {
+            "input": 1,
+            "output": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        }
+      ]
+    }
+  ]
+}

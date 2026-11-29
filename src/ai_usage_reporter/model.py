@@ -235,6 +235,8 @@ THREAD_EVENT_KINDS = (PROMPT, MODEL, TOOL_START, TOOL_END, TURN_END)
 SPAWN = "spawn"
 #: The ``names`` level fields of a :class:`ThreadEvent` (cached only when set).
 _NAMES_DETAIL = frozenset({"commands", "mcp_server", "named_files", "agent_type"})
+#: Thread event fields left out of the cache when empty.
+_OPTIONAL_DETAIL = _NAMES_DETAIL | {"parent_thread", "child_thread"}
 #: Marks a :class:`ThreadEvent` in the parse cache, next to the usage events.
 _THREAD_CACHE_TAG = "thread_event"
 
@@ -288,11 +290,19 @@ class ThreadEvent:
     mcp_server: str | None = None
     named_files: tuple[tuple[str, str, int, int], ...] = ()
     agent_type: str | None = None
+    #: Who started which thread (local ids, hashed before anything is sent): ``parent_thread`` is the
+    #: thread that started this event's thread when the log says so on the thread's own lines (``None``:
+    #: the main thread, or not said); ``child_thread`` names the thread a subagent call of this event
+    #: started (set on the call's result).
+    parent_thread: str | None = None
+    child_thread: str | None = None
 
     def to_cache(self) -> dict[str, Any]:
-        """A JSON-able form for the local parse cache (never sent anywhere); empty ``names`` detail is left out."""
+        """A JSON-able form for the local parse cache (never sent anywhere); empty optional detail is left out."""
         data: dict[str, Any] = {
-            f.name: getattr(self, f.name) for f in fields(self) if f.name not in _NAMES_DETAIL or getattr(self, f.name)
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.name not in _OPTIONAL_DETAIL or getattr(self, f.name)
         }
         data["timestamp"] = self.timestamp.isoformat()
         data[_THREAD_CACHE_TAG] = True

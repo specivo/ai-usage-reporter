@@ -211,7 +211,9 @@ def test_recommended_activity_key() -> None:
     assert activity_key("codex", "s-1", "t1", date(2026, 11, 5), None) == expected
 
 
-@pytest.mark.parametrize("name", ["minimal.json", "counts.json", "names.json", "commits.json", "on-behalf.json"])
+@pytest.mark.parametrize(
+    "name", ["minimal.json", "counts.json", "names.json", "commits.json", "on-behalf.json", "thread-fields.json"]
+)
 def test_valid_examples_pass_the_schema(name: str) -> None:
     batch = json.loads(EXAMPLES.joinpath("valid", name).read_text("utf-8"))
     activity_validator("batch.schema.json").validate(batch)
@@ -230,6 +232,10 @@ def test_invalid_examples_fail_as_the_server_says() -> None:
             continue  # a whole-batch error
         for record, outcome in zip(batch["records"], answer["records"], strict=True):
             assert validator.is_valid(record) == outcome["schema_valid"], (name, outcome)
+            if outcome.get("needs_usage"):
+                # Only a server holding the usage records can reject it (the totals rule): offline, it passes.
+                assert not activity_rule_errors(record), (name, outcome)
+                continue
             # The rules beyond the schema that a counts reporter must keep (the level, test runs, the timeline).
             if outcome["schema_valid"] and not outcome["field"].startswith("files."):
                 assert outcome["field"] in activity_rule_errors(record), (name, outcome)
@@ -323,8 +329,17 @@ def test_claude_code_home_gives_the_numbers_worked_out_by_hand(tmp_path: Path) -
             ["2026-11-05T10:01:10Z", "2026-11-05T10:02:21Z", "edit"],
             ["2026-11-05T23:59:50Z", "2026-11-05T23:59:55Z", "other"],
         ],
+        # The first turn (141 s) and 23:59:50 .. 23:59:55; ten requests of 100 + 10 tokens.
+        "active_seconds": 146,
+        "models": [{"model": SONNET, "requests": 10, "tokens": {"input": 1000, "output": 100}}],
     }
     assert main_day2["usage_date"] == "2026-11-06" and main_day2["categories"] == {}
+    # 23:59:55 .. 00:00:11, and the subagent's 3 s: day 2's usage record holds 19 s.
+    assert main_day2["active_seconds"] == 16 and sub["active_seconds"] == 3
+    assert [r.to_wire().get("active_seconds") for r in collected.records] == [146, 19]
+    assert sub["models"] == [{"model": SONNET, "requests": 2, "tokens": {"input": 200, "output": 20}}]
+    # The main thread started the subagent: no parent thread.
+    assert "parent_thread" not in sub
     assert main_day2["timeline"] == [["2026-11-05T23:59:55Z", "2026-11-06T00:00:11Z", "subagent"]]
     assert _strip(sub) == {
         "tool": "claude-code",
@@ -340,6 +355,8 @@ def test_claude_code_home_gives_the_numbers_worked_out_by_hand(tmp_path: Path) -
         "subagents_spawned": 0,
         "test_runs": {"count": 0, "failed": 0},
         "timeline": [["2026-11-06T00:00:06Z", "2026-11-06T00:00:09Z", "read"]],
+        "active_seconds": 3,
+        "models": [{"model": SONNET, "requests": 2, "tokens": {"input": 200, "output": 20}}],
     }
     # Each day's records are anchored to that day's usage record, and keyed as the contract recommends.
     for wire in wires:
@@ -379,6 +396,8 @@ def test_codex_home_gives_the_numbers_worked_out_by_hand(tmp_path: Path) -> None
             ["2026-11-05T14:01:30Z", "2026-11-05T14:02:10Z", "search"],
             ["2026-11-05T14:02:10Z", "2026-11-05T14:05:00Z", "subagent"],
         ],
+        "active_seconds": 300,
+        "models": [{"model": "gpt-5-codex", "requests": 1, "tokens": {"input": 1000, "output": 100}}],
     }
 
 

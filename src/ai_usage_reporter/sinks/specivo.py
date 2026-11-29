@@ -21,7 +21,11 @@ with the same API key, after the usage: :meth:`SpecivoSink.activity_supported` a
 the server (``GET``) once; a ``404``, or an answer that does not list the version,
 means it takes none, and nothing is sent. :meth:`SpecivoSink.send_activity` splits
 the records under that endpoint's own limits and handles ``429``, ``5xx``, ``413``
-and the per-record results exactly as for usage.
+and the per-record results exactly as for usage. Its ``optional_fields`` (thread time, parent
+and usage) are remembered by the pipeline, which sends only the ones listed.
+
+Every request carries ``X-Agent-Background: 1``: the reporter's calls are housekeeping
+of the client, and Specivo opens no agent session for them.
 """
 
 from __future__ import annotations
@@ -49,6 +53,8 @@ TIMEOUT_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 300.0
 SERVER_ERROR_ATTEMPTS = 3
 RATE_LIMIT_ATTEMPTS = 5
+#: Sent on every request: a background call of the client, not an agent's work (Specivo opens no session for it).
+BACKGROUND_HEADER = "X-Agent-Background"
 
 
 class SinkError(RuntimeError):
@@ -176,6 +182,8 @@ class ActivityInfo:
     max_bytes: int
     levels: list[str]
     categories: list[str]
+    #: The record properties added within v1 that the server accepts; none when it does not say.
+    optional_fields: frozenset[str] = frozenset()
 
 
 class SpecivoSink:
@@ -213,6 +221,8 @@ class SpecivoSink:
             "Authorization": f"Bearer {self._api_key}",
             "Accept": "application/json",
             "User-Agent": f"ai-usage-reporter/{__version__}",
+            # The reporter's own housekeeping: Specivo opens no agent session for it.
+            BACKGROUND_HEADER: "1",
         }
         if json_body:
             headers["Content-Type"] = "application/json"
@@ -297,6 +307,9 @@ class SpecivoSink:
                 max_bytes=max(1, int(data.get("max_bytes") or DEFAULT_MAX_BYTES)),
                 levels=[str(v) for v in data.get("levels") or []],
                 categories=[str(v) for v in data.get("categories") or []],
+                optional_fields=frozenset(str(v) for v in data["optional_fields"])
+                if isinstance(data.get("optional_fields"), list)
+                else frozenset(),
             )
         except (TypeError, ValueError):
             raise SinkError("the server's answer about work activity is malformed") from None

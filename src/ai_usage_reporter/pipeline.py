@@ -21,6 +21,16 @@ the parse cache's version, so changing the levels or ``extra_commands`` parses
 again and a session never keeps names a later config would not allow. Commits
 are read from git (:meth:`~ai_usage_reporter.enrich.GitInfo.commit_log`) only
 for a main thread's record at level ``commits``.
+
+**Thread time, parent and usage.** Each activity record also carries its
+thread's ``active_seconds``, ``parent_thread`` and ``models``
+(:func:`thread_figures`, :func:`thread_parents`), sent only to a server that
+lists them. They are cut from the same requests as the usage records of the
+group: each usage record's ``active_seconds`` is shared out among the threads
+whose requests it holds (largest remainder, so the threads of a group add up to
+the usage records exactly), and a thread's ``models`` sums its own requests'
+tokens, so it never exceeds the usage records of its session, day, segment and
+model.
 """
 
 from __future__ import annotations
@@ -28,17 +38,19 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ai_usage_reporter.activity import Span, attribute_threads, deduplicate_thread_events
+from ai_usage_reporter.activity import Span, ThreadKey, attribute_threads, deduplicate_thread_events
 from ai_usage_reporter.activity_names import NameDetail, PathResolver, allowed_commands
 from ai_usage_reporter.activity_record import (
+    ACTIVITY_OPTIONAL_FIELDS,
     COMMITS,
     COUNTS,
     LEVELS,
@@ -47,7 +59,9 @@ from ai_usage_reporter.activity_record import (
     ActivityRecord,
     ActivityRecordError,
     CommitDetail,
+    ModelUsage,
     activity_key,
+    gate_activity_fields,
     lowest_level,
     reaches,
     thread_hash,
@@ -149,6 +163,9 @@ class Collected:
     activity: list[ActivityRecord] = field(default_factory=list)
     #: How many of ``records`` (the last ones) are zeroed buckets a later split left behind.
     superseded: int = 0
+    #: The key of each of today's usage records -> its group (tool, session, UTC day, segment issue), the
+    #: group the activity records anchored to it describe (local only; for checks and tests).
+    usage_groups: dict[str, tuple[str, str, date, str | None]] = field(default_factory=dict)
 
     @property
     def current_records(self) -> list[ContractRecord]:
@@ -338,6 +355,7 @@ def collect(
     markers: list[UsageEvent] = []
     parts: list[_Part] = []
     thread_types: dict[tuple[str, str, str | None], str] = {}
+    parents: dict[ThreadKey, str] = {}
     detail = name_detail(config, git, excluded)
     for name in names:
         adapter = registry.get(name)
@@ -385,6 +403,7 @@ def collect(
         if getattr(adapter, "work_activity", True):
             # An adapter that yields thread events for active time only (no tool categories) says so.
             parts.extend(_work_parts(thread_events, adapter_usage, copy_of, position, report, thread_types))
+            parents.update(thread_parents(thread_events))
     if selection.session is not None:
         wanted = selection.session
         # A record holds a session's full totals, so naming a child session (a
@@ -426,15 +445,23 @@ def collect(
     group_repos: dict[tuple[str, str, date, str | None], set[str | None]] = {}
     #: The same groups -> (working directory, start, end) of each bucket, where level commits looks for commits.
     group_windows: dict[tuple[str, str, date, str | None], list[tuple[str | None, datetime, datetime]]] = {}
+    #: (tool, session, day, segment issue, model) of every record -> the active seconds it sends (``None``: none).
+    bucket_seconds: dict[tuple[str, str, date, str | None, str], int | None] = {}
+    usage_groups: dict[str, tuple[str, str, date, str | None]] = {}
     for bucket in buckets:
         record = enricher.record(bucket)
         try:
-            record.to_wire()
+            built = record.to_wire()
         except RecordError:
             invalid += 1
             continue
         records.append(record)
+        sent_seconds = built.get("active_seconds")
+        bucket_seconds[(bucket.tool, bucket.session_id, bucket.usage_date, bucket.segment_issue, bucket.model)] = (
+            sent_seconds if isinstance(sent_seconds, int) else None
+        )
         group = (bucket.tool, bucket.session_id, bucket.usage_date, bucket.segment_issue)
+        usage_groups[record.idempotency_key] = group
         rank = (bucket.started_at, bucket.model)
         if group not in anchors or rank < anchors[group][0]:
             anchors[group] = (rank, record)
@@ -464,6 +491,8 @@ def collect(
             group_repos,
             thread_types=thread_types,
             commits_for=commits_for,
+            figures=thread_figures(events, activity, issues, bucket_seconds),
+            parents=parents,
         )
     except Exception:  # work activity must never break the usage push
         work = []
@@ -477,7 +506,13 @@ def collect(
         work.extend(superseded_activity(work, state))
         state.commit()
     return Collected(
-        records=records, reports=reports, too_old=too_old, invalid=invalid, activity=work, superseded=superseded
+        records=records,
+        reports=reports,
+        too_old=too_old,
+        invalid=invalid,
+        activity=work,
+        superseded=superseded,
+        usage_groups=usage_groups,
     )
 
 
@@ -533,11 +568,15 @@ def build_activity(
     *,
     thread_types: Mapping[tuple[str, str, str | None], str] | None = None,
     commits_for: Callable[[tuple[str, str, date, str | None]], tuple[CommitDetail, ...]] | None = None,
+    figures: Mapping[tuple[str, str, str | None, date, str | None], ThreadFigures] | None = None,
+    parents: Mapping[ThreadKey, str] | None = None,
 ) -> list[ActivityRecord]:
     """One activity record per session, thread, UTC day and issue segment that has work and an anchor record.
 
     At level ``names`` the record also carries the group's allow-listed names (only what the adapters
     kept), at level ``commits`` a main thread's record also the commits *commits_for* finds for its group.
+    Every record carries its thread's *figures* (active seconds and usage by model) and the hash of the
+    thread its *parents* name (every record of the thread names the same one).
     """
     groups: dict[tuple[str, str, str | None, date, str | None], GroupWork] = {}
     for part in parts:
@@ -570,6 +609,8 @@ def build_activity(
             continue
         wire_session = anchor.session_id or session
         thread_id = thread_hash(tool, wire_session, thread) if thread is not None else None
+        parent = (parents or {}).get((tool, session, thread)) if thread is not None else None
+        figure = (figures or {}).get((tool, session, thread, day, issue))
         start = datetime(day.year, day.month, day.day, tzinfo=UTC)
         window = ((start - timedelta(days=1)).timestamp(), min(start + timedelta(days=2), now).timestamp())
         summary = summarise(group, window)
@@ -603,6 +644,9 @@ def build_activity(
             timeline=summary.timeline,
             on_behalf_of=config.on_behalf_of,
             allowed_commands=allowed_commands(config.activity_extra_commands),
+            active_seconds=figure.active_seconds if figure is not None else None,
+            parent_thread=thread_hash(tool, wire_session, parent) if parent is not None else None,
+            models=figure.models if figure is not None else (),
             **named,
         )
         try:
@@ -612,6 +656,107 @@ def build_activity(
         if report is not None:
             report.activity_records += 1
         out.append(record)
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadFigures:
+    """A thread's share of its group's usage records: active seconds (``None``: not measured) and usage by model."""
+
+    active_seconds: int | None
+    models: tuple[ModelUsage, ...]
+
+
+def apportion(total: int, shares: Mapping[Any, float]) -> dict[Any, int]:
+    """*total* whole seconds shared out in proportion to *shares*, largest remainder first; the parts add up to it."""
+    keys = sorted(shares, key=lambda key: str(key))
+    whole = sum(max(0.0, shares[key]) for key in keys)
+    if not keys:
+        return {}
+    if whole <= 0:
+        # Nothing to go by (the usage record's seconds are 0 as well, unless floats disagree): the first takes it.
+        return {key: (total if index == 0 else 0) for index, key in enumerate(keys)}
+    exact = {key: max(0.0, shares[key]) * total / whole for key in keys}
+    out = {key: math.floor(value) for key, value in exact.items()}
+    rest = total - sum(out.values())
+    for key in sorted(keys, key=lambda key: (-(exact[key] - out[key]), str(key)))[: max(0, rest)]:
+        out[key] += 1
+    if rest < 0 or sum(out.values()) != total:  # pragma: no cover - float rounding only
+        largest = max(keys, key=lambda key: (out[key], str(key)))
+        out[largest] += total - sum(out.values())
+    return out
+
+
+def thread_figures(
+    events: Sequence[UsageEvent],
+    activity: Sequence[Sequence[Span] | None],
+    issues: Sequence[str | None] | None,
+    bucket_seconds: Mapping[tuple[str, str, date, str | None, str], int | None],
+) -> dict[tuple[str, str, str | None, date, str | None], ThreadFigures]:
+    """Each thread's figures in each group (session, thread, UTC day, issue segment), cut from the usage records.
+
+    Only requests of a usage record that is sent count (*bucket_seconds* names them). A record's
+    ``active_seconds`` is shared out among its threads by the active time their requests own; its tokens
+    and requests are each request's own.
+    """
+    shares: defaultdict[tuple[str, str, date, str | None, str], dict[str | None, float]] = defaultdict(dict)
+    usage: defaultdict[tuple[str, str, str | None, date, str | None], dict[str, tuple[int, TokenCounts]]] = defaultdict(
+        dict
+    )
+    for index, event in enumerate(events):
+        day = event.timestamp.astimezone(UTC).date()
+        issue = issues[index] if issues is not None else None
+        bucket = (event.tool, event.session_id, day, issue, event.model)
+        if bucket not in bucket_seconds:
+            continue
+        thread = event.thread_id
+        owned = activity[index]
+        if owned is not None:
+            by_thread = shares[bucket]
+            by_thread[thread] = by_thread.get(thread, 0.0) + sum(end - start for start, end in owned)
+        models = usage[(event.tool, event.session_id, thread, day, issue)]
+        requests, tokens = models.get(event.model, (0, TokenCounts()))
+        models[event.model] = (requests + max(0, event.requests), tokens + event.tokens)
+    seconds: dict[tuple[str, str, str | None, date, str | None], int] = {}
+    for (tool, session, day, issue, model), by_thread in shares.items():
+        total = bucket_seconds[(tool, session, day, issue, model)]
+        if total is None:
+            continue
+        for thread, part in apportion(total, by_thread).items():
+            key = (tool, session, thread, day, issue)
+            seconds[key] = seconds.get(key, 0) + part
+    return {
+        key: ThreadFigures(
+            active_seconds=seconds.get(key),
+            models=tuple(
+                ModelUsage(model=model, requests=requests, tokens=tokens)
+                for model, (requests, tokens) in sorted(models.items())
+            ),
+        )
+        for key, models in usage.items()
+    }
+
+
+def thread_parents(thread_events: Sequence[ThreadEvent]) -> dict[ThreadKey, str]:
+    """The thread that started each subagent thread, where that was another subagent (local ids).
+
+    A subagent call's result naming the thread it started (``child_thread``) decides; else what the
+    thread's own lines say (``parent_thread``). A thread the main thread started has no entry.
+    """
+    started: dict[ThreadKey, tuple[datetime, str | None]] = {}
+    stated: dict[ThreadKey, str] = {}
+    for event in thread_events:
+        if event.thread_id is not None and event.parent_thread:
+            stated.setdefault((event.tool, event.session_id, event.thread_id), event.parent_thread)
+        if event.child_thread:
+            child = (event.tool, event.session_id, event.child_thread)
+            if child not in started or event.timestamp < started[child][0]:
+                started[child] = (event.timestamp, event.thread_id)
+    out: dict[ThreadKey, str] = {}
+    for key in {*started, *stated}:
+        parent = started[key][1] if key in started else stated[key]
+        if key[2] is not None and parent is not None and parent != key[2]:
+            out[key] = parent
     return out
 
 
@@ -636,6 +781,7 @@ def superseded_activity(records: Sequence[ActivityRecord], state: State) -> list
         thread = payload.get("thread")
         kind = payload.get("thread_kind")
         behalf = payload.get("on_behalf_of")
+        parent = payload.get("parent_thread")
         out.append(
             ActivityRecord(
                 idempotency_key=row.idempotency_key,
@@ -652,6 +798,10 @@ def superseded_activity(records: Sequence[ActivityRecord], state: State) -> list
                 test_runs=(0, 0),
                 timeline=(),
                 on_behalf_of=behalf if isinstance(behalf, str) else None,
+                # Cleared like the counts; the parent stays, since the thread's newest record decides it.
+                active_seconds=0 if "active_seconds" in payload else None,
+                parent_thread=parent if isinstance(parent, str) else None,
+                models=() if "models" in payload else None,
             )
         )
     return out
@@ -1114,6 +1264,37 @@ def activity_known_levels(state: State) -> list[str] | None:
     return [str(level) for level in levels] if isinstance(levels, list) else None
 
 
+def activity_known_fields(state: State) -> frozenset[str] | None:
+    """The optional activity fields the server listed at the last push (``None``: no push asked it yet).
+
+    A server asked by an older reporter, which did not remember them, counts as listing none.
+    """
+    raw = state.meta(ACTIVITY_SUPPORTED_META)
+    try:
+        memo = json.loads(raw) if raw is not None else None
+    except ValueError:
+        return None
+    if not isinstance(memo, dict):
+        return None
+    listed = memo.get("optional_fields")
+    return frozenset(str(name) for name in listed) if isinstance(listed, list) else frozenset()
+
+
+def gate_activity_like_last_push(wires: Sequence[dict[str, Any]], state: State) -> list[dict[str, Any]]:
+    """*wires* without the optional fields the server did not list at the last push (all kept before one)."""
+    fields = activity_known_fields(state)
+    return list(wires) if fields is None else [gate_activity_fields(w, fields) for w in wires]
+
+
+def refuses_models(outcome: Outcome) -> bool:
+    """Whether the server refused a record for its ``models`` (the totals rule, or a model it does not take)."""
+    return (
+        outcome.status == "rejected"
+        and outcome.error_code == "invalid_record"
+        and (outcome.error_field or "").split(".", 1)[0] == "models"
+    )
+
+
 def activity_known_unsupported(state: State) -> bool:
     """Whether the last push found that the server takes no work activity."""
     raw = state.meta(ACTIVITY_SUPPORTED_META)
@@ -1140,6 +1321,8 @@ class ActivityDelivery:
     warnings: Counter[str] = field(default_factory=Counter)
     #: Why the activity could not be sent at all (the usage push is not affected).
     error: str | None = None
+    #: Records sent again without ``models`` after the server refused them for it.
+    models_dropped: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1153,6 +1336,7 @@ class ActivityDelivery:
             "errors": dict(self.errors),
             "warnings": dict(self.warnings),
             "error": self.error,
+            "models_dropped": self.models_dropped,
         }
 
 
@@ -1224,12 +1408,22 @@ def deliver_activity(
         if not summary.supported:
             return summary
         info = getattr(sink, "activity_info", None)
-        taken = getattr(info(), "levels", None) if callable(info) else None
+        answer = info() if callable(info) else None
+        taken = getattr(answer, "levels", None)
+        listed = getattr(answer, "optional_fields", None)
+        accepted = frozenset(listed) if listed is not None else frozenset(ACTIVITY_OPTIONAL_FIELDS)
         if ledger is not None and taken is not None:
-            memo = {"url": getattr(sink, "url", None), "supported": True, "levels": list(taken)}
+            memo = {
+                "url": getattr(sink, "url", None),
+                "supported": True,
+                "levels": list(taken),
+                # So that show-payload and push --dry-run, which stay offline, gate the same way.
+                "optional_fields": sorted(accepted),
+            }
             ledger.set_meta(ACTIVITY_SUPPORTED_META, json.dumps(memo))
             ledger.commit()
-        wires = [within_levels(r, taken).to_wire() for r in records]
+        # Before hashing: a record sent without them goes again once the server lists them.
+        wires = [gate_activity_fields(within_levels(r, taken).to_wire(), accepted) for r in records]
         if ledger is None:
             to_send = wires
         else:
@@ -1245,6 +1439,24 @@ def deliver_activity(
         summary.error = f"unexpected {type(exc).__name__}"
         return summary
     by_key = {w["idempotency_key"]: w for w in to_send}
+    #: The hash of each record as built, when what is stored is a copy sent without its models.
+    built: dict[str, str] = {}
+    retry = [by_key[o.idempotency_key] for o in outcomes if o.idempotency_key in by_key and refuses_models(o)]
+    retry = [w for w in retry if "models" in w]
+    if retry:
+        # The models broke the server's totals rule (its usage records differ from ours): the rest of the
+        # record still goes, and the same record is not tried with them again until it changes.
+        stripped = [{k: v for k, v in w.items() if k != "models"} for w in retry]
+        built = {w["idempotency_key"]: payload_hash(w) for w in retry}
+        try:
+            again = send(stripped)
+        except Exception:  # work activity must never break the usage push
+            again = []
+        retried = {o.idempotency_key: o for o in again}
+        outcomes = [retried.get(o.idempotency_key, o) for o in outcomes]
+        by_key.update((copy["idempotency_key"], copy) for copy in stripped)
+        summary.models_dropped = len(retried)
+        summary.warnings["models_dropped"] += len(retried)
     for outcome in outcomes:
         summary.statuses[outcome.status] += 1
         for code in outcome.warnings:
@@ -1254,7 +1466,7 @@ def deliver_activity(
         wire = by_key.get(outcome.idempotency_key)
         if ledger is None or wire is None:
             continue
-        digest = payload_hash(wire)
+        digest = built.get(outcome.idempotency_key) or payload_hash(wire)
         if outcome.accepted:
             ledger.save_activity(wire, digest, SENT)
         elif outcome.status == PENDING or outcome.error_code in ACTIVITY_RETRY_ERRORS:

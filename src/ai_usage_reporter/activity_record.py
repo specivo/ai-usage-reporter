@@ -21,12 +21,21 @@ allow-lists of :mod:`ai_usage_reporter.activity_names` (a server, command or
 subagent type that is not allowed becomes ``other``, a path that is not safe is
 counted in ``files_outside``), and commit subjects and branches are cleaned
 again, so nothing that slipped past an adapter can be sent.
+
+**Optional fields** (:data:`ACTIVITY_OPTIONAL_FIELDS`, level ``counts``): the
+thread's ``active_seconds``, its ``parent_thread`` (the hash of the subagent
+thread that started it) and ``models`` (its tokens and requests by model). They
+are numbers, model names already sent with usage, and a thread hash.
+:func:`gate_activity_fields` removes the ones a server does not list in its
+``optional_fields``, so a server that lists none gets exactly the record it got
+before they existed. A value that does not fit is left out, never sent.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -42,7 +51,8 @@ from ai_usage_reporter.activity_names import (
     looks_secret,
     safe_relative_path,
 )
-from ai_usage_reporter.record import SPAN_DAY_MARGIN, canonical_json, opaque_session_id
+from ai_usage_reporter.model import TOKEN_CLASSES, TokenCounts
+from ai_usage_reporter.record import MAX_ACTIVE_SECONDS, SPAN_DAY_MARGIN, canonical_json, opaque_session_id
 from ai_usage_reporter.work_activity import (
     ACTIVITY_VERSION,
     CATEGORIES,
@@ -66,6 +76,13 @@ DEFAULT_LEVEL = COUNTS
 THREAD_KINDS = ("main", "subagent")
 MAX_COUNT = 10**9
 MAX_COMMITS = 100
+#: Record properties added within v1 (all level ``counts``): sent only to a server that lists them.
+ACTIVITY_OPTIONAL_FIELDS: tuple[str, ...] = ("active_seconds", "parent_thread", "models")
+#: The contract's limits of a ``models`` item and of the list.
+MAX_MODELS = 20
+MAX_MODEL_NAME = 200
+MAX_MODEL_REQUESTS = 100_000_000
+MAX_MODEL_TOKENS = 10**12
 
 _KEY = re.compile(r"^[\x21-\x7e]{1,128}$")
 _TOOL = re.compile(r"^[a-z0-9][a-z0-9-]{1,49}$")
@@ -98,6 +115,15 @@ class CommitDetail:
     branch: str | None = None
     committed_at: str | None = None
     subject: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsage:
+    """A thread's share of its group's usage of one model: the requests and the tokens of its own requests."""
+
+    model: str
+    requests: int
+    tokens: TokenCounts
 
 
 def thread_hash(tool: str, session_id: str, thread: str) -> str:
@@ -148,6 +174,11 @@ class ActivityRecord:
     agent_type: str | None = None
     #: Level ``commits``.
     commits: tuple[CommitDetail, ...] | None = None
+    #: Optional fields (level ``counts``, see the module docs): the thread's active seconds, the hashed
+    #: thread of the subagent that started it, and its usage by model. ``None``: left out.
+    active_seconds: int | None = None
+    parent_thread: str | None = None
+    models: tuple[ModelUsage, ...] | None = None
     #: Not a contract field: the command names this record may send (the built-in list and the person's
     #: ``extra_commands``); the serializer sends any other name as ``other``.
     allowed_commands: frozenset[str] = field(default=KNOWN_COMMANDS, repr=False, compare=False)
@@ -237,6 +268,7 @@ def to_wire(record: ActivityRecord, now: datetime | None = None) -> dict[str, An
         wire["test_runs"] = {"count": runs, "failed": failed}
     if record.timeline is not None:
         wire["timeline"] = _timeline(record, now)
+    wire.update(_thread_fields(record))
     if reaches(record.level, NAMES):
         wire.update(_names(record))
     if reaches(record.level, COMMITS) and record.commits is not None:
@@ -245,6 +277,55 @@ def to_wire(record: ActivityRecord, now: datetime | None = None) -> dict[str, An
     if behalf is not None and not _CONTROL.search(behalf) and 1 <= len(behalf) <= 255:
         wire["on_behalf_of"] = behalf
     return wire
+
+
+def gate_activity_fields(wire: dict[str, Any], accepted: Collection[str]) -> dict[str, Any]:
+    """*wire* without the :data:`ACTIVITY_OPTIONAL_FIELDS` not in *accepted*; *wire* itself when nothing goes."""
+    drop = [name for name in ACTIVITY_OPTIONAL_FIELDS if name in wire and name not in accepted]
+    if not drop:
+        return wire
+    return {key: value for key, value in wire.items() if key not in drop}
+
+
+def _in_range(value: object, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= high
+
+
+def _thread_fields(record: ActivityRecord) -> dict[str, Any]:
+    """The optional fields that fit the contract; one that does not is left out."""
+    out: dict[str, Any] = {}
+    if record.active_seconds is not None and _in_range(record.active_seconds, MAX_ACTIVE_SECONDS):
+        out["active_seconds"] = record.active_seconds
+    parent = record.parent_thread
+    if parent is not None and isinstance(parent, str) and _THREAD.match(parent) and parent != record.thread:
+        out["parent_thread"] = parent
+    if record.models is not None:
+        out["models"] = _models(record.models)
+    return out
+
+
+def _models(models: tuple[ModelUsage, ...]) -> list[dict[str, Any]]:
+    """The ``models`` items, sorted by model. An item that does not fit (or repeats a model) is left out.
+
+    Beyond :data:`MAX_MODELS` the models with the fewest tokens are left out: their tokens are never moved
+    to another model, so no item can exceed the usage records of its own model.
+    """
+    items: dict[str, dict[str, Any]] = {}
+    totals: dict[str, int] = {}
+    for usage in models:
+        name = usage.model
+        if not isinstance(name, str) or not 1 <= len(name) <= MAX_MODEL_NAME or _CONTROL.search(name):
+            continue
+        if name in items or not _in_range(usage.requests, MAX_MODEL_REQUESTS):
+            continue
+        numbers = {kind: getattr(usage.tokens, kind) for kind in TOKEN_CLASSES}
+        if not all(_in_range(number, MAX_MODEL_TOKENS) for number in numbers.values()):
+            continue
+        tokens = {kind: number for kind, number in numbers.items() if number}
+        items[name] = {"model": name, "requests": usage.requests, "tokens": tokens}
+        totals[name] = sum(numbers.values())
+    kept = sorted(items, key=lambda name: (-totals[name], name))[:MAX_MODELS]
+    return [items[name] for name in sorted(kept)]
 
 
 def _merge(entries: dict[str, list[int]], name: str, values: tuple[int, ...]) -> None:

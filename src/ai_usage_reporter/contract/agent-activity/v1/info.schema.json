@@ -96,7 +96,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Record properties added within v1 that the server accepts; send them only when listed. Empty in the first revision."
+      "description": "Record properties added within v1 that the server accepts; send them only when listed. The second revision lists active_seconds, parent_thread and models."
     }
   }
 }

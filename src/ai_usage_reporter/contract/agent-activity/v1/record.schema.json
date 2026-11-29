@@ -145,6 +145,34 @@
       },
       "description": "Level counts. The thread's active spans labelled with their main category: sorted, not overlapping, each ending after it starts, within 24 hours of usage_date."
     },
+    "active_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 10000000,
+      "description": "Level counts; optional field (send only to a server that lists it in optional_fields). The thread's active seconds in the group, measured as the usage record's active_seconds (same definition version): for every group, the sum over its threads equals the usage records' active_seconds of the same session, day and segment."
+    },
+    "parent_thread": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "Level counts; optional field (send only to a server that lists it in optional_fields). The thread (same form as 'thread') of the subagent that started this thread; left out or null when the main thread started it or the log does not say. Never equal to 'thread'."
+    },
+    "models": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "maxItems": 20,
+      "items": {
+        "$ref": "#/$defs/model_usage"
+      },
+      "description": "Level counts; optional field (send only to a server that lists it in optional_fields). The thread's share of the group's AI usage by model: at most 20 items, each model once, model names exactly as in the usage records. A model's tokens must not exceed the tokens of the usage records the same account sent for the same target user, tool, session, day and model."
+    },
     "mcp_servers": {
       "type": [
         "array",
@@ -367,6 +395,59 @@
       ],
       "items": false,
       "description": "[start, end, category]: two RFC 3339 timestamps with an offset and the category that took most of the span."
+    },
+    "model_usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "requests",
+        "tokens"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The model name exactly as the usage records (specivo.ai-usage.v1 'model') name it."
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000,
+          "description": "The thread's model requests."
+        },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/token_count"
+            },
+            "output": {
+              "$ref": "#/$defs/token_count"
+            },
+            "cache_write_5m": {
+              "$ref": "#/$defs/token_count"
+            },
+            "cache_write_1h": {
+              "$ref": "#/$defs/token_count"
+            },
+            "cache_read": {
+              "$ref": "#/$defs/token_count"
+            },
+            "reasoning": {
+              "$ref": "#/$defs/token_count"
+            }
+          },
+          "description": "The thread's tokens by class, in the usage contract's classes (long-context requests included); a missing class is 0."
+        }
+      }
+    },
+    "token_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000000
     }
   }
 }

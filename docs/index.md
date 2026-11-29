@@ -467,6 +467,15 @@ What a record holds at the default level, `counts` (counts, durations and times 
 | `subagents_spawned` | Subagents the thread started |
 | `timeline` | Up to 300 segments `[start, end, category]`: the active time, each part labelled with the category of the tool run covering it |
 | `thread`, `thread_kind` | A hash naming the thread (none for the main thread), and `main` or `subagent` |
+| `active_seconds` | The thread's active seconds in the group (see below) |
+| `parent_thread` | For a subagent started by another subagent: that subagent's thread hash |
+| `models` | The thread's requests and tokens by model (at most 20 models), in the token classes of the usage records |
+
+The last three are sent only to a server that lists them (Specivo 0.16.0 and later): Specivo then
+shows each subagent's exact time, its tokens and cost as a share of the session's usage, and a
+subagent started by a subagent under that subagent. A server that does not list them gets exactly
+the records it got before. Model names were already sent with usage; nothing else new leaves the
+machine.
 
 How it is worked out (definition version 1):
 
@@ -499,6 +508,16 @@ How it is worked out (definition version 1):
   of the run before it (else after it). Neighbours with the same label are merged, a segment under
   30 seconds that touches another is folded into the longer neighbour, and over 300 segments the
   closest are joined.
+- **Thread time and usage.** Each usage record's `active_seconds` is shared out among the threads
+  whose requests it holds, in proportion to the active time those requests own (rounded so the
+  parts add up), so the threads of a group always add up to the usage records of the same
+  session, day and issue segment. A thread's `models` sums its own requests: tokens per class
+  (long-context requests included) and requests per model, never more than the usage records hold.
+  With `active_time = false` no `active_seconds` is sent here either.
+- **Parent thread.** Claude Code: the `Agent` or `Task` call whose result names the subagent's id
+  (`agentId`) shows which thread started it; a subagent transcript's `.meta.json` (`parentAgentId`)
+  says the same when no call does. Codex: the subagent rollout's `parent_thread_id`. A subagent the
+  main thread started has no `parent_thread`; every record of a thread names the same parent.
 
 ### Levels
 
@@ -594,6 +613,8 @@ settings would not send. The ledger keeps each record as it was sent.
 - Nothing is sent unless the server answers `GET /api/v1/agent-activity/ingest` (Specivo 0.16.0
   or later): a server without it (404) gets no activity, and the usage push is not affected. The
   default level `counts` therefore only takes effect against such a server.
+- Every request (usage and activity) carries the header `X-Agent-Background: 1`: the reporter's
+  calls are the client's own housekeeping, and Specivo opens no agent session for them.
 - Usage goes first, then activity, in batches under the endpoint's limits (500 records, 1 MiB).
   A record is sent only once its usage record is in the ledger as sent, and again only when it
   changed.
@@ -601,12 +622,15 @@ settings would not send. The ledger keeps each record as it was sent.
   (`internal_error`) is sent again on the next push; one it refused (`invalid_record`) is not, until
   it changes. When a session's issue split changes, a group sent before that no longer exists is
   sent again empty, so Specivo does not keep its old counts.
-- `ai-usage show-payload` and `push --dry-run` print the activity records a push would send, after
-  the usage records, in their own `specivo.agent-activity.v1` envelope (with a heading on standard
+- Usage goes before activity also because Specivo checks each record's `models` against the usage
+  records it already holds. If it still refuses a record for its `models`, the record is sent again
+  at once without them (warning `models_dropped`), and not tried with them again until it changes.
+- `ai-usage show-payload` and `push --dry-run` print the activity records a push would send (with
+  the optional fields the server listed at the last push), after the usage records, in their own `specivo.agent-activity.v1` envelope (with a heading on standard
   error). `push --sink json --output usage.json` writes them to `usage.activity.json`.
 - `ai-usage doctor` shows the level, the per-repository patterns (with a warning for a pattern that
   grants more than the global level), the records per source and level, how many groups a level of
-  `off` left out, and whether the server takes work activity.
+  `off` left out, and whether the server takes work activity and which thread fields it lists.
 
 | Tool | Work activity |
 |---|---|
@@ -821,8 +845,10 @@ your repositories in `[projects]` to get the precise reasons.
 - **Sent as work activity** (level `counts`, unless `[activity] level = "off"`; only to a server that
   takes it): per session, thread, day and issue segment, the number of tool runs and their seconds
   by category, the number of files changed, lines added and removed, test runs and failures,
-  subagents started, a timeline of category-labelled segments, and a hashed thread id. No names of
-  anything: no command, path, file name, MCP server or commit. Only for repositories you set to
+  subagents started, a timeline of category-labelled segments, a hashed thread id, and (to a server
+  that lists them) the thread's active seconds, the hashed thread of the subagent that started it,
+  and its requests and tokens by model. No names of anything: no command, path, file name, MCP
+  server or commit. Only for repositories you set to
   `names` or `commits`: allow-listed command names, MCP server names, repository-relative paths of
   edited files, subagent types, and (at `commits`) your commits' SHAs, branches and subject lines.
   See [Work activity](#work-activity).

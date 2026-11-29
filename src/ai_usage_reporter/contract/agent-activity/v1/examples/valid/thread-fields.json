@@ -1,0 +1,49 @@
+{
+  "schema": "specivo.agent-activity.v1",
+  "client": {
+    "name": "ai-usage-reporter",
+    "version": "1.4.0"
+  },
+  "records": [
+    {
+      "idempotency_key": "example-activity-thread-fields",
+      "usage_key": "example-usage-anchor",
+      "tool": "claude-code",
+      "session_id": "example-session",
+      "usage_date": "2026-11-05",
+      "level": "counts",
+      "activity_version": 1,
+      "categories": {
+        "edit": {
+          "count": 4,
+          "seconds": 60
+        }
+      },
+      "thread": "b7c1e09a4f2d6e83",
+      "thread_kind": "subagent",
+      "timeline": [
+        [
+          "2026-11-05T10:00:00Z",
+          "2026-11-05T10:12:00Z",
+          "edit"
+        ]
+      ],
+      "active_seconds": 540,
+      "parent_thread": "4e9d2a7c81f03b65",
+      "models": [
+        {
+          "model": "claude-sonnet-4-5",
+          "requests": 6,
+          "tokens": {
+            "input": 600,
+            "output": 120,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "reasoning": 0
+          }
+        }
+      ]
+    }
+  ]
+}

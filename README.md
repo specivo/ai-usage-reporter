@@ -215,6 +215,9 @@ turns it off. See [Active time](docs/index.md#active-time).
 Per session, thread, day and issue, the reporter also sends a summary of the agent's work on your
 machine (tool runs by category and their seconds, files changed, lines added and removed, test runs
 and failures, subagents, a labelled timeline) to Specivo servers that take it (0.16.0 or later).
+Servers that list them also get each thread's active seconds, its tokens by model and, for a
+subagent started by a subagent, that subagent's thread hash, so Specivo can show time, cost and
+nesting per subagent.
 The default level, `counts`, sends counts and durations only, never a name, command, path or
 content; `[activity] level = "off"` (globally or per repository) sends nothing. Repositories you
 opt in (`names`, `commits`) also send allow-listed command names, MCP servers, repository-relative
