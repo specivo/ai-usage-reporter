@@ -3,6 +3,26 @@
 Release notes of `specivo-ai-usage-reporter`. Install a release with
 `uv tool install git+https://github.com/specivo/ai-usage-reporter@vX.Y.Z` (or `pipx install`).
 
+## 0.10.0
+
+Thread time, parent and usage on work activity, and pushes that open no agent session.
+
+- Every request to Specivo carries `X-Agent-Background: 1`, so the reporter's pushes no longer
+  open agent sessions.
+- Work activity records gain three optional fields, sent only to a server that lists them
+  (Specivo 0.16.0 and later): the thread's `active_seconds` (each usage record's seconds shared
+  out among its threads, so a group's threads add up to its usage records exactly), its `models`
+  (requests and tokens by model, at most 20, sorted, never above the usage records), and for a
+  subagent started by another subagent its `parent_thread` (that subagent's thread hash). Claude
+  Code finds the parent from the `Agent`/`Task` result that names the subagent, else from the
+  subagent's `.meta.json`; Codex from `parent_thread_id`. Nothing else new leaves the machine.
+- A server that lists none of them gets exactly the records it got before. When a server starts
+  listing them, the next push sends the records again with them. `show-payload` and
+  `push --dry-run` leave out the fields the server did not list at the last push; `doctor` shows
+  which it lists.
+- A record the server refuses for its `models` is sent again at once without them (warning
+  `models_dropped`).
+
 ## 0.9.0
 
 Work activity levels `names` and `commits`, for the repositories you opt in.
