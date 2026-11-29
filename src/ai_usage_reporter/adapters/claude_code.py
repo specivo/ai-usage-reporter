@@ -74,6 +74,12 @@ What the transcript format looks like, and what this adapter does with it:
     ``mcp__<server>__<tool>`` call, the edited file's repository-relative path,
     and a subagent transcript's type (``agentType`` of its ``.meta.json``, nothing
     else of that file).
+  - who started a subagent: an ``Agent``/``Task`` result's ``toolUseResult.agentId``
+    names the subagent it started (its transcript is ``agent-<agentId>``), so the
+    thread holding the call is its parent; a subagent transcript's ``.meta.json``
+    ``parentAgentId`` says the same from the other side (read for every subagent,
+    with ``agentType``; nothing else of that file). Both are local ids; only a
+    hash of the parent's thread is sent (``parent_thread``).
 
 - **Route.** Claude Code does not log the endpoint it called, so the route
   comes from, in this order:
@@ -103,6 +109,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -157,6 +164,10 @@ TOOL_CATEGORIES = {
     "Task": "subagent",
     "SendMessage": "subagent",
 }
+#: The keys of a subagent's ``.meta.json`` that are read.
+META_KEYS = frozenset({"agentType", "parentAgentId"})
+#: What a subagent id looks like (``agentId``, ``parentAgentId``).
+AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 #: Tools whose result tells which file changed and how (``toolUseResult``).
 EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write", "NotebookEdit"})
 
@@ -182,16 +193,32 @@ def call_names(detail: NameDetail, name: str | None, arguments: object) -> dict[
     return {}
 
 
-def subagent_type(transcript: Path) -> str | None:
-    """The allowed type name of a subagent transcript, from ``agentType`` of its ``.meta.json`` (nothing else)."""
+def _keep_meta(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Called for every JSON object of a subagent's .meta.json: only the two keys read are kept (its
+    # description, the task given to the subagent, is dropped at once).
+    return {key: value for key, value in pairs if key in META_KEYS}
+
+
+def subagent_meta(transcript: Path) -> dict[str, Any]:
+    """``agentType`` and ``parentAgentId`` of a subagent transcript's ``.meta.json``; nothing else of it is kept."""
     meta = transcript.with_name(transcript.name.split(".", 1)[0] + ".meta.json")
     try:
         if meta.stat().st_size > MAX_SETTINGS_BYTES:
-            return None
-        data = json.loads(meta.read_text("utf-8"))
+            return {}
+        data = json.loads(meta.read_text("utf-8"), object_pairs_hook=_keep_meta)
     except (OSError, ValueError):
-        return None
-    return agent_type_name(data.get("agentType")) if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def subagent_type(transcript: Path) -> str | None:
+    """The allowed type name of a subagent transcript, from ``agentType`` of its ``.meta.json`` (nothing else)."""
+    return agent_type_name(subagent_meta(transcript).get("agentType"))
+
+
+def agent_thread(agent_id: object) -> str | None:
+    """The thread of the subagent with this ``agentId`` (``agent-<id>``, as its transcript is named), if it is an id."""
+    return f"agent-{agent_id}" if isinstance(agent_id, str) and AGENT_ID.match(agent_id) else None
 
 
 def edit_detail(result: object) -> tuple[int, int, tuple[str, ...]]:
@@ -309,7 +336,7 @@ def _usage_tokens(usage: dict[str, Any]) -> TokenCounts:
 class ClaudeCodeAdapter:
     name = "claude-code"
     provider = "anthropic"
-    parser_version = "claude-code/5"
+    parser_version = "claude-code/6"
 
     def __init__(self) -> None:
         #: Session -> the base URL host the hook saw ('' for none), for the parses of one run.
@@ -343,14 +370,18 @@ class ClaudeCodeAdapter:
         usage: list[UsageEvent] = []
         organization: str | None = None
         detail = src.detail
-        agent_type = subagent_type(src.path) if detail is not None and is_subagent_file else None
+        meta = subagent_meta(src.path) if is_subagent_file else {}
+        agent_type = agent_type_name(meta.get("agentType")) if detail is not None else None
+        # The subagent that started this one; the main thread's subagents have none.
+        parent = agent_thread(meta.get("parentAgentId"))
+        parent = parent if parent != file_thread else None
         for line in iter_json_lines(src.path, src.stats):
             if line.get("type") == "session-owner":
                 organization = organization or get_str(line, "organizationUuid")
                 continue
             thread = file_thread if is_subagent_file else _sidechain_thread(line)
             for thread_event in self._thread_events(
-                line, file_session, is_subagent_file, thread, names, detail, agent_type
+                line, file_session, is_subagent_file, thread, names, detail, agent_type, parent
             ):
                 src.stats.thread_events += 1
                 yield thread_event
@@ -434,6 +465,7 @@ class ClaudeCodeAdapter:
         names: dict[str, str | None],
         detail: NameDetail | None = None,
         agent_type: str | None = None,
+        parent: str | None = None,
     ) -> Iterator[ThreadEvent]:
         """The thread events of one line (see the module docs); reads ids, names and the permission source only.
 
@@ -454,6 +486,8 @@ class ClaudeCodeAdapter:
             detail_type: dict[str, Any] = {"agent_type": agent_type}
         else:
             detail_type = {}
+        if parent is not None:
+            detail_type["parent_thread"] = parent
 
         def event(name: str, call_id: str | None = None, **extra: Any) -> ThreadEvent:
             origin = uuid or f"{session}|{thread or ''}|{when.isoformat()}"
@@ -512,6 +546,11 @@ class ClaudeCodeAdapter:
             # A line holds one toolUseResult: it describes the block only when the block is alone.
             edits = tool in EDIT_TOOLS and not failed and len(results) == 1
             added, removed, files = edit_detail(line.get("toolUseResult")) if edits else (0, 0, ())
+            # The subagent an Agent/Task call started, from its result's agentId (its transcript's name).
+            child: str | None = None
+            if tool in SUBAGENT_TOOLS and len(results) == 1:
+                result = line.get("toolUseResult")
+                child = agent_thread(result.get("agentId")) if isinstance(result, dict) else None
             named: tuple[tuple[str, str, int, int], ...] = ()
             if keep is not None and files:
                 result = line.get("toolUseResult")
@@ -528,6 +567,7 @@ class ClaudeCodeAdapter:
                 lines_removed=removed,
                 files=files,
                 **({"named_files": named} if named else {}),
+                **({"child_thread": child} if child is not None and child != thread else {}),
             )
 
     def _marks(

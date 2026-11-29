@@ -33,10 +33,11 @@ Where this page and a schema disagree, one of them has a bug. Please report it.
 4. [Privacy levels](#privacy-levels)
 5. [Never accepted](#never-accepted)
 6. [Groups, anchors and upserts](#groups-anchors-and-upserts)
-7. [Reporting for someone else](#reporting-for-someone-else)
-8. [The response](#the-response)
-9. [Limits](#limits)
-10. [Compatibility rules](#compatibility-rules)
+7. [Thread time, parent and usage](#thread-time-parent-and-usage)
+8. [Reporting for someone else](#reporting-for-someone-else)
+9. [The response](#the-response)
+10. [Limits](#limits)
+11. [Compatibility rules](#compatibility-rules)
 
 ## Endpoints and authentication
 
@@ -63,13 +64,16 @@ usage first, then activity, so that every anchor exists.
   "server_time": "2026-11-06T12:00:00.123456Z",
   "levels": ["counts", "names", "commits"],
   "categories": ["read", "search", "edit", "shell", "test", "git", "web", "subagent", "mcp", "other"],
-  "limits": {"timeline": 300, "mcp_servers": 50, "commands": 100, "files": 200, "commits": 100},
-  "optional_fields": []
+  "limits": {"timeline": 300, "mcp_servers": 50, "commands": 100, "files": 200, "commits": 100, "models": 20},
+  "optional_fields": ["active_seconds", "parent_thread", "models"]
 }
 ```
 
 `optional_fields` lists record properties added within v1 that the server accepts; send such a
-property only to a server that lists it. The first revision has none.
+property only to a server that lists it. The first revision had none; the second lists
+`active_seconds`, `parent_thread` and `models` (see [Thread time, parent and usage](#thread-time-parent-and-usage)).
+A server of the first revision ignores them with the warning `unknown_fields` and stores none
+of them, so a reporter that leaves them out for such a server sends exactly what it sent before.
 
 ## The batch
 
@@ -111,6 +115,9 @@ Required: `idempotency_key`, `usage_key`, `tool`, `session_id`, `usage_date`, `l
 | `subagents_spawned` | counts | Number of child threads started. |
 | `test_runs` | counts | `{"count": 4, "failed": 1}`: commands classified as test runs, and those that ended with an error. `failed <= count`. |
 | `timeline` | counts | At most 300 segments `[start, end, category]`: the thread's active spans labelled with the category that took most of each. RFC 3339 timestamps with an offset, `start < end`, sorted, not overlapping (a segment may start where the previous one ends), within 24 hours of `usage_date` and not in the future. |
+| `active_seconds` | counts | Optional field. The thread's active seconds in the group, a whole number from 0 to 10,000,000, measured as the usage record's `active_seconds` (same definition version). |
+| `parent_thread` | counts | Optional field. The `thread` of the subagent that started this thread, in the same form as `thread`; left out (or `null`) when the main thread started it or the log does not say. Never equal to `thread`. |
+| `models` | counts | Optional field. At most 20 items `{"model", "requests", "tokens"}`: the thread's share of the group's usage by model. `model` is the model name exactly as the usage records name it (1 to 200 characters), each model once; `requests` 0 to 10^8; `tokens` the usage contract's classes `input`, `output`, `cache_write_5m`, `cache_write_1h`, `cache_read`, `reasoning` (long-context requests included, a missing class is 0), each 0 to 10^12. |
 | `mcp_servers` | names | At most 50 `{"server", "count", "seconds"}`; `server` is an MCP server name of 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or digit. Each server once. |
 | `commands` | names | At most 100 `{"name", "count", "failed"}`. `name` is a program's base name, for `git` also its verb: it must match `^[a-z0-9][a-z0-9._+-]{0,31}( [a-z][a-z-]{0,23})?$` (`pytest`, `make`, `git commit`). Never arguments. Each name once, `failed <= count`. |
 | `files` | names | At most 200 `{"path", "edits", "added", "removed"}`. `path` is relative to the repository root, 1 to 255 characters: no leading `/`, `\` or `~`, no `..` segment, no `:` (so no drive letter and no URL), no backslash, no control characters (C0 or C1) and no bidirectional formatting characters (U+202A to U+202E, U+2066 to U+2069). Each path once. |
@@ -128,7 +135,7 @@ includes everything of the levels before it.
 
 | Level | Adds |
 |---|---|
-| `counts` | `thread`, `thread_kind`, `categories`, `files_changed`, `lines_added`, `lines_removed`, `subagents_spawned`, `test_runs`, `timeline`: counts, durations, line totals and the labelled timeline. No names of anything. |
+| `counts` | `thread`, `thread_kind`, `categories`, `files_changed`, `lines_added`, `lines_removed`, `subagents_spawned`, `test_runs`, `timeline`, and the optional `active_seconds`, `parent_thread`, `models`: counts, durations, line totals, the labelled timeline, a parent thread's hash and tokens by model (model names are sent with usage already). No names of anything else. |
 | `names` | `mcp_servers`, `commands`, `files`, `files_outside`, `agent_type`: MCP server names, command names without arguments, repository-relative paths, subagent type names. |
 | `commits` | `commits`: SHAs, branches and subject lines. |
 
@@ -169,6 +176,42 @@ the activity with it, and deleting the entry deletes its activity. The anchor mu
 The reporting account needs what it would need to report the anchor entry's usage now: **Log AI
 usage** in the anchor entry's project (unassigned entries: one's own only).
 
+## Thread time, parent and usage
+
+Three optional `counts` properties tell Specivo more about a thread than its timeline does.
+Send each only to a server that lists it in `optional_fields`; leave it out otherwise. Each may
+be sent without the others.
+
+- **`active_seconds`**: the thread's exact active time in the group. For every group (session,
+  day and issue segment) the reporter's threads add up to the usage records' `active_seconds`.
+  Specivo shows a subagent's time as measured when every record of its thread carries it, and
+  as "about" (the length of its timeline) otherwise.
+- **`parent_thread`**: the thread that started this one, when that was a subagent. Specivo then
+  shows the subagent under that subagent. A `parent_thread` that names no subagent thread of the
+  same session (unknown, or the record's own `thread`, or part of a loop of parents) is treated as
+  absent: the subagent hangs under the main thread. On a main-thread record it is stored and ignored.
+  The same thread should name the same parent in every record; where records differ, the newest
+  record of the thread (by day, then by when it was stored) wins, also when it leaves the parent out.
+- **`models`**: the thread's tokens by model, so that Specivo can show tokens and cost per
+  subagent. The usage records stay the ledger: Specivo never changes their totals, and shows a
+  subagent's figure as a breakdown of its session's usage, priced like the session's usage
+  entries of the same day and model.
+
+**The totals rule.** For each item of `models`, every token class must be at most the tokens of
+the usage records the **same account** sent for the **same target user, `tool`, `session_id`,
+`usage_date` and `model`** (every issue segment of that day counts, excluded entries too).
+Otherwise the record is rejected with `invalid_record` and `field` = `models.<index>` (the
+item), never the value. Push usage first, so that the totals are there. A reporter that keeps its
+threads' tokens within the usage records of the same session, day and **segment** always meets
+the rule. The threads of a group may add up to less than the usage records (a thread that was
+not reported), never to more.
+
+Specivo checks the rule once per batch: one read of the usage totals for every record that
+carries `models`.
+
+**Replacing.** A record is the complete state of its group, also for these properties: a resend
+that leaves one out clears what was stored for it.
+
 ## Reporting for someone else
 
 `on_behalf_of` works as in the usage contract: the account needs **Log AI usage for others** in
@@ -207,7 +250,7 @@ A batch whose envelope is valid always gets **HTTP 200**, even if every record w
 
 | Code | Meaning | Retry? |
 |---|---|---|
-| `invalid_record` | The record breaks the schema, its level or a rule on this page; `field` names the property or item (`files.3.path`), never its value | No, fix it |
+| `invalid_record` | The record breaks the schema, its level or a rule on this page (also [the totals rule](#thread-time-parent-and-usage) of `models`, `field` = `models.<index>`); `field` names the property or item (`files.3.path`), never its value | No, fix it |
 | `usage_not_found` | No usage entry with `usage_key` reported by this account for the target user | Yes, after pushing the usage record |
 | `key_conflict` | Another account reported the anchor entry, or this activity key, for this user | No |
 | `duplicate_key` | The batch already holds this key for this user | No |
@@ -229,7 +272,7 @@ warning means stored.
 - At most **500 records** and **1 MiB** per request; `GET` returns both. A batch of `names` or
   `commits` records can reach the byte limit before the record limit: split by size.
 - The per-record limits in `GET` `limits` (timeline 300, MCP servers 50, commands 100, files 200,
-  commits 100) and the string lengths in the schema.
+  commits 100, models 20) and the string lengths in the schema.
 - Specivo allows 60 activity batches per minute per account by default
   (`AI_USAGE_INGEST_RATE_LIMIT_PER_MINUTE`), counted apart from usage batches.
 
@@ -237,6 +280,9 @@ warning means stored.
 
 - Within v1, changes are additive: new optional record properties are listed in `GET`
   `optional_fields`; nothing required is added, nothing removed, no meaning changes.
+- Revisions: the first revision listed no optional field. The second lists `active_seconds`,
+  `parent_thread` and `models` (all `counts` level, allowed at every level). A reporter sends
+  them only to a server that lists them, so its records to an older server stay unchanged.
 - A server ignores record and batch properties it does not know (`unknown_fields`) and never
   stores them; the published schemas stay strict so that reporters catch their own typos.
   Unknown `categories` keys are the exception: they reject the record.

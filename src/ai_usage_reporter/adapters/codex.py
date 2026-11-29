@@ -63,7 +63,9 @@ What the rollout format looks like, and what this adapter does with it:
   ``sub_session_id``, which is also its thread: its usage, marks and thread
   events are one thread of the parent session, so an unmarked subagent takes
   the parent's issue at its start, and ``push --session <child>`` selects the
-  parent. Only the first ``session_meta`` of a file counts: the subagent's
+  parent. When ``parent_thread_id`` is another subagent (not the root
+  session), the child's thread events carry it as their ``parent_thread``
+  (a local id; only its hash is sent). Only the first ``session_meta`` of a file counts: the subagent's
   rollout starts with a copy of the parent's history (its own
   ``session_meta``, then the parent's, the parent's turns and calls), and
   every line before ``subagent_history_start_ordinal`` (by the line's
@@ -125,6 +127,7 @@ What the rollout format looks like, and what this adapter does with it:
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
@@ -330,7 +333,7 @@ def codex_homes(ctx: DiscoveryContext) -> list[Path]:
 class CodexAdapter:
     name = "codex"
     provider = "openai"
-    parser_version = "codex/6"
+    parser_version = "codex/7"
 
     def discover(self, ctx: DiscoveryContext) -> Iterable[SourceFile]:
         can_decompress = zstd_available()
@@ -368,6 +371,8 @@ class CodexAdapter:
         session = src.session_hint or src.path.name
         #: Set for a subagent rollout: its own id (the thread), reported under the parent ``session``.
         child: str | None = None
+        #: A subagent rollout's parent when that is another subagent (``None``: the root started it).
+        parent_thread: str | None = None
         meta_seen = False
         #: Lines before this ordinal of a subagent rollout copy the parent's history.
         history_start: int | None = None
@@ -413,6 +418,8 @@ class CodexAdapter:
                     root = get_str(payload, "session_id")
                     session = (root if root and root.lower() != own else parent).lower()
                     child = own
+                    # Without the root in session_id the parent is the session, and the thread hangs under it.
+                    parent_thread = parent.lower() if parent.lower() != session else None
                     child_start = parse_timestamp(line.get("timestamp"))
                     if detail is not None:
                         agent_type = agent_type_name(payload.get("agent_role"))
@@ -522,7 +529,7 @@ class CodexAdapter:
             thread_events = [e for e in thread_events if e.timestamp >= floor]
         for thread_event in sorted(thread_events, key=lambda e: e.timestamp):
             src.stats.thread_events += 1
-            yield thread_event
+            yield dataclasses.replace(thread_event, parent_thread=parent_thread) if parent_thread else thread_event
 
     def _turn_event(
         self, line: dict[str, object], payload: dict[str, object], session: str, child: str | None
