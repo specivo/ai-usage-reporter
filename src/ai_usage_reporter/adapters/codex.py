@@ -418,6 +418,7 @@ class CodexAdapter:
                     root = get_str(payload, "session_id")
                     session = (root if root and root.lower() != own else parent).lower()
                     child = own
+                    # Without the root in session_id the parent is the session, and the thread hangs under it.
                     parent_thread = parent.lower() if parent.lower() != session else None
                     child_start = parse_timestamp(line.get("timestamp"))
                     if detail is not None:

@@ -718,6 +718,14 @@ def thread_figures(
         requests, tokens = models.get(event.model, (0, TokenCounts()))
         models[event.model] = (requests + max(0, event.requests), tokens + event.tokens)
     seconds: dict[tuple[str, str, str | None, date, str | None], int] = {}
+    #: Threads with requests in a usage record that sends no seconds: their time would be partial, so none.
+    partial: set[tuple[str, str, str | None, date, str | None]] = set()
+    for index, event in enumerate(events):
+        day = event.timestamp.astimezone(UTC).date()
+        issue = issues[index] if issues is not None else None
+        bucket = (event.tool, event.session_id, day, issue, event.model)
+        if bucket in bucket_seconds and bucket_seconds[bucket] is None:
+            partial.add((event.tool, event.session_id, event.thread_id, day, issue))
     for (tool, session, day, issue, model), by_thread in shares.items():
         total = bucket_seconds[(tool, session, day, issue, model)]
         if total is None:
@@ -727,7 +735,7 @@ def thread_figures(
             seconds[key] = seconds.get(key, 0) + part
     return {
         key: ThreadFigures(
-            active_seconds=seconds.get(key),
+            active_seconds=None if key in partial else seconds.get(key),
             models=tuple(
                 ModelUsage(model=model, requests=requests, tokens=tokens)
                 for model, (requests, tokens) in sorted(models.items())
@@ -769,6 +777,8 @@ def superseded_activity(records: Sequence[ActivityRecord], state: State) -> list
     """
     current = {r.idempotency_key for r in records}
     days = {(r.tool, r.session_id, r.usage_date.isoformat()) for r in records}
+    #: The parent today's records give each thread: a cleared record sends the same (the newest record decides).
+    parents = {(r.tool, r.session_id, r.thread): r.parent_thread for r in records if r.thread is not None}
     out: list[ActivityRecord] = []
     for row in state.activities(SENT):
         if row.idempotency_key in current or (row.tool, row.session_id, row.usage_date) not in days:
@@ -782,6 +792,8 @@ def superseded_activity(records: Sequence[ActivityRecord], state: State) -> list
         kind = payload.get("thread_kind")
         behalf = payload.get("on_behalf_of")
         parent = payload.get("parent_thread")
+        if isinstance(thread, str) and (row.tool, row.session_id, thread) in parents:
+            parent = parents[(row.tool, row.session_id, thread)]
         out.append(
             ActivityRecord(
                 idempotency_key=row.idempotency_key,
@@ -1446,17 +1458,31 @@ def deliver_activity(
     if retry:
         # The models broke the server's totals rule (its usage records differ from ours): the rest of the
         # record still goes, and the same record is not tried with them again until it changes.
-        stripped = [{k: v for k, v in w.items() if k != "models"} for w in retry]
-        built = {w["idempotency_key"]: payload_hash(w) for w in retry}
+        stripped = {w["idempotency_key"]: {k: v for k, v in w.items() if k != "models"} for w in retry}
         try:
-            again = send(stripped)
-        except Exception:  # work activity must never break the usage push
+            again = send(list(stripped.values()))
+        except SinkError as exc:
+            summary.error = str(exc)
             again = []
-        retried = {o.idempotency_key: o for o in again}
-        outcomes = [retried.get(o.idempotency_key, o) for o in outcomes]
-        by_key.update((copy["idempotency_key"], copy) for copy in stripped)
-        summary.models_dropped = len(retried)
-        summary.warnings["models_dropped"] += len(retried)
+        except Exception as exc:  # work activity must never break the usage push
+            summary.error = f"unexpected {type(exc).__name__}"
+            again = []
+        summary.sent += len(stripped)
+        retried = {o.idempotency_key: o for o in again if o.idempotency_key in stripped}
+        for key in stripped:
+            if key in retried:
+                # Stored under the hash of the record as built, so it is not tried with its models again.
+                built[key] = payload_hash(by_key[key])
+                by_key[key] = stripped[key]
+        # A resend that got no answer leaves the record as built, waiting: the next push tries it again.
+        outcomes = [
+            retried.get(o.idempotency_key)
+            or (Outcome(o.idempotency_key, PENDING, "internal_error") if o.idempotency_key in stripped else o)
+            for o in outcomes
+        ]
+        summary.models_dropped = sum(1 for o in retried.values() if o.accepted)
+        if summary.models_dropped:
+            summary.warnings["models_dropped"] += summary.models_dropped
     for outcome in outcomes:
         summary.statuses[outcome.status] += 1
         for code in outcome.warnings:

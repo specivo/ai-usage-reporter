@@ -434,3 +434,58 @@ def test_canaries_never_leave_with_the_thread_fields(nested_home: Path, repo: Pa
     # No local id of a subagent is sent, only hashes.
     for local in ("lead01", "help01", "side01", fx.CODEX_CHILD, fx.CODEX_GRANDCHILD):
         assert local not in outputs["http bodies"] and local not in outputs["json sink"]
+
+
+def test_a_failed_resend_without_models_is_tried_again(nested_home: Path) -> None:
+    def decide(index: int, record: dict[str, Any]) -> dict[str, Any] | None:
+        return rejected(index, record, "invalid_record", "models.0") if "models" in record else None
+
+    server = Server(decide=decide, activity_status=[200, 401])  # type: ignore[arg-type]
+    with State.in_memory() as state:
+        collected = _collect(nested_home, state=state)
+        sink = server.sink()
+        deliver(collected.records, sink, state)
+        summary = deliver_activity(collected.activity, sink, state)
+        assert summary.error and summary.models_dropped == 0 and "models_dropped" not in summary.warnings
+        assert summary.statuses == {"pending": len(collected.activity)}
+        healthy = Server(decide=decide)  # type: ignore[arg-type]
+        healthy.stored = set(server.stored)
+        summary = deliver_activity(_collect(nested_home, state=state).activity, healthy.sink(), state)
+        assert summary.models_dropped == len(collected.activity) and summary.error is None
+
+
+def test_a_cleared_group_takes_the_parent_of_todays_records() -> None:
+    day = date(2026, 11, 5)
+    with State.in_memory() as state:
+        old = {
+            "idempotency_key": "gone", "usage_key": "u", "tool": "codex", "session_id": "s",
+            "usage_date": "2026-11-05", "level": "counts", "activity_version": 1, "categories": {}, "thread": "t2",
+            "thread_kind": "subagent", "parent_thread": "t1",
+        }  # fmt: skip
+        state.save_activity(old, payload_hash(old), SENT)
+        current = ActivityRecord("kept", "u", "codex", "s", day, thread="t2", thread_kind="subagent")
+        (cleared,) = superseded_activity([current], state)
+        assert cleared.parent_thread is None  # today's record of the thread names none: the main thread
+        moved = dataclasses.replace(current, parent_thread="t9")
+        (cleared,) = superseded_activity([moved], state)
+        assert cleared.parent_thread == "t9"
+
+
+def test_a_thread_with_requests_in_a_record_without_seconds_sends_none() -> None:
+    from ai_usage_reporter.model import UsageEvent
+    from ai_usage_reporter.pipeline import thread_figures
+
+    when = datetime(2026, 11, 5, 10, tzinfo=UTC)
+    day = when.date()
+
+    def request(model: str, thread: str | None) -> UsageEvent:
+        return UsageEvent(tool="codex", session_id="s", model=model, timestamp=when, tokens=TokenCounts(input=10),
+                          thread=thread)  # fmt: skip
+
+    events = [request("a", None), request("b", None), request("a", "t1")]
+    activity = [((0.0, 4.0),), ((4.0, 6.0),), ((0.0, 3.0),)]
+    figures = thread_figures(
+        events, activity, None, {("codex", "s", day, None, "a"): 7, ("codex", "s", day, None, "b"): None}
+    )
+    assert figures[("codex", "s", None, day, None)].active_seconds is None  # part of its time is not sent
+    assert figures[("codex", "s", "t1", day, None)].active_seconds == 3

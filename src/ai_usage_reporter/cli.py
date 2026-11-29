@@ -29,7 +29,7 @@ from typing import Any, TextIO
 
 from ai_usage_reporter import CONTRACT_VERSION, __version__
 from ai_usage_reporter import schedule as schedules
-from ai_usage_reporter.activity_record import ACTIVITY_SCHEMA, LEVELS
+from ai_usage_reporter.activity_record import ACTIVITY_OPTIONAL_FIELDS, ACTIVITY_SCHEMA, LEVELS
 from ai_usage_reporter.adapters import Registry, load_adapters
 from ai_usage_reporter.adapters._jsonl import zstd_available
 from ai_usage_reporter.apikey import KeyFileError, keyring_available, resolve_api_key, store_api_key
@@ -665,7 +665,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print("  work activity: the server takes none (no activity endpoint); none is sent")
             else:
                 print(f"  work activity: takes {ACTIVITY_SCHEMA} at levels {', '.join(activity_info.levels)}")
-                listed = sorted(activity_info.optional_fields)
+                listed = sorted(set(activity_info.optional_fields) & set(ACTIVITY_OPTIONAL_FIELDS))
                 print(
                     "  work activity thread fields: "
                     + (", ".join(listed) if listed else "none (the server is older; they are left out)")
