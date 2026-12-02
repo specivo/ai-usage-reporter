@@ -3,6 +3,19 @@
 Release notes of `specivo-ai-usage-reporter`. Install a release with
 `uv tool install git+https://github.com/specivo/ai-usage-reporter@vX.Y.Z` (or `pipx install`).
 
+## 0.10.1
+
+Records are kept when the server refuses the API key.
+
+- On `401` or `403` (for example `on_behalf_of_inactive`, when the person an agent works for is
+  deactivated or locked, or `invalid_api_key`), the records of the push stay in the retry queue as
+  pending with the server's error code, instead of being lost once the tool deletes its logs. The
+  first push after the key works again sends each of them once. The push stops at the first
+  refusal, with no retry in the run, exits with status 2 and says what to do; it never prints the
+  key. `ai-usage status` lists the waiting records with the code.
+- `push` and `status` warn when the retry queue holds more than 5,000 records.
+- Work activity is not queued: it is built again from the tool's logs, as before.
+
 ## 0.10.0
 
 Thread time, parent and usage on work activity, and pushes that open no agent session.
