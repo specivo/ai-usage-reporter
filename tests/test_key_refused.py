@@ -13,7 +13,7 @@ from ai_usage_reporter import cli
 from ai_usage_reporter.pipeline import deliver
 from ai_usage_reporter.record import Attribution
 from ai_usage_reporter.sinks.specivo import HttpResponse, KeyRefusedError, SpecivoSink
-from ai_usage_reporter.state import PENDING, SENT, State
+from ai_usage_reporter.state import PENDING, REJECTED, SENT, State
 from tests.conftest import INFO, FakeServer, make_record, ok, result_item
 from tests.test_cli import env as env  # noqa: F401 - pytest fixture
 from tests.test_cli import server as cli_server  # noqa: F401 - pytest fixture
@@ -186,7 +186,7 @@ def test_push_keeps_the_records_and_exits_2_then_sends_them_once(
     assert cli.main(["push", "--no-git"]) == 2
     _, err = capsys.readouterr()
     assert "on_behalf_of_inactive" in err and "reassign the agent" in err
-    assert "10 records wait in the retry queue" in err
+    assert "10 usage records wait in the retry queue" in err
     assert "spv_cli_test" not in err
     assert cli.main(["push", "--no-git"]) == 2  # refused again: no duplicate rows
     assert cli_server.refused == 2
@@ -224,7 +224,103 @@ def test_a_long_queue_is_reported(
     out, _ = capsys.readouterr()
     assert "warning: the retry queue holds 10 records" in out
 
-    monkeypatch.setattr(cli, "QUEUE_WARN_RECORDS", 11)
+    monkeypatch.setattr(cli, "QUEUE_WARN_RECORDS", 10)
     assert cli.main(["status"]) == 0
     out, _ = capsys.readouterr()
     assert "warning" not in out
+
+
+def test_a_refused_agent_log_resend_keeps_the_record_as_built(server: FakeServer) -> None:
+    attribution = Attribution(issue_ref="ACME-12", issue_ref_source="agent_log", project_key="ACME")
+    record = make_record(attribution=attribution)
+
+    def not_found(records: list[dict[str, Any]]) -> HttpResponse:
+        return ok(
+            records,
+            lambda i, r: result_item(i, r["idempotency_key"], "rejected", error={"code": "not_found", "message": "m"}),
+        )
+
+    server.responders = [not_found, lambda records: INACTIVE]
+    with State.in_memory() as state:
+        with pytest.raises(KeyRefusedError):
+            deliver([record], _sink(server), state)
+        row = state.bucket(record.idempotency_key)
+        assert row is not None and (row.status, row.error_code) == (PENDING, "on_behalf_of_inactive")
+        # The copy the refused resend carried, stored under the hash of the record as built.
+        assert row.payload["attribution"].get("issue_ref_source") != "agent_log"
+        server.refuse = None
+        deliver([record], _sink(server), state)
+        row = state.bucket(record.idempotency_key)
+        assert row is not None and row.status == SENT
+        assert deliver([record], _sink(server), state).sent == 0  # no loop through the fallback
+
+
+def test_a_refused_conflict_resend_keeps_the_stripped_copy(server: FakeServer) -> None:
+    def conflict(records: list[dict[str, Any]]) -> HttpResponse:
+        return ok(
+            records,
+            lambda i, r: result_item(
+                i, r["idempotency_key"], "rejected", error={"code": "attribution_conflict", "message": "m"}
+            ),
+        )
+
+    server.responders = [conflict, lambda records: INACTIVE]
+    record = make_record(attribution=Attribution(project_key="ACME", git_branch="main"))
+    with State.in_memory() as state:
+        with pytest.raises(KeyRefusedError):
+            deliver([record], _sink(server), state)
+        row = state.bucket(record.idempotency_key)
+        assert row is not None and row.status == PENDING and row.drop_explicit
+        assert row.payload["attribution"] == {"git_branch": "main"}
+        server.refuse = None
+        deliver([], _sink(server), state)  # logs gone: the stripped copy goes, no conflict round
+        assert server.posts[-1][0]["attribution"] == {"git_branch": "main"}
+        assert state.bucket(record.idempotency_key).status == SENT  # type: ignore[union-attr]
+
+
+def test_a_final_rejection_before_the_refusal_stays_final(server: FakeServer) -> None:
+    server.info = {**INFO, "max_records": 1}
+
+    def reject(records: list[dict[str, Any]]) -> HttpResponse:
+        return ok(
+            records,
+            lambda i, r: result_item(
+                i, r["idempotency_key"], "rejected", error={"code": "key_conflict", "message": "m"}
+            ),
+        )
+
+    server.responders = [reject, lambda records: INACTIVE]
+    first, second = make_record(1), make_record(2)
+    with State.in_memory() as state:
+        with pytest.raises(KeyRefusedError) as caught:
+            deliver([first, second], _sink(server), state)
+        assert caught.value.queued == 1
+        assert state.bucket(first.idempotency_key).status == REJECTED  # type: ignore[union-attr]
+        assert state.bucket(second.idempotency_key).status == PENDING  # type: ignore[union-attr]
+
+
+def test_a_session_push_leaves_the_queue_of_other_pushes_alone(server: FakeServer) -> None:
+    server.responders = [lambda records: HttpResponse(503, {}, b"")] * 3
+    with State.in_memory() as state:
+        old = make_record(1)
+        deliver([old], _sink(server), state)
+        server.refuse = INVALID
+        with pytest.raises(KeyRefusedError):
+            deliver([make_record(2)], _sink(server), state, include_queue=False)
+        assert state.bucket(old.idempotency_key).error_code == "server_unavailable"  # type: ignore[union-attr]
+        assert state.bucket(make_record(2).idempotency_key).error_code == "invalid_api_key"  # type: ignore[union-attr]
+        attempts = state.bucket(make_record(2).idempotency_key).attempts  # type: ignore[union-attr]
+        assert attempts == 0  # refused at the server info: nothing was posted
+
+
+def test_a_refused_push_warns_about_a_long_queue(
+    env: dict[str, Path],  # noqa: F811
+    cli_server: FakeServer,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "QUEUE_WARN_RECORDS", 5)
+    cli_server.refuse = INACTIVE
+    assert cli.main(["push", "--no-git"]) == 2
+    _, err = capsys.readouterr()
+    assert "warning: the retry queue holds 10 records" in err

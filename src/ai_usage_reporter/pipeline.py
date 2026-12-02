@@ -1161,19 +1161,25 @@ class _Progress:
     to_send: list[dict[str, Any]] | None = None
     #: The hash of each record as built, when what is sent is a reduced copy.
     built: dict[str, str] = field(default_factory=dict)
-    #: Whether the outcomes of the first send are recorded.
-    first_send_recorded: bool = False
+    #: The send in progress: the records it sends by key, the hashes to store for them, and drop_explicit.
+    stage: tuple[dict[str, dict[str, Any]], Mapping[str, str], bool | None] | None = None
     #: Keys stored on the server or refused for good in this push.
     settled: set[str] = field(default_factory=set)
 
+    def begin(self, wires: Sequence[dict[str, Any]], hashes: Mapping[str, str], drop_explicit: bool | None) -> None:
+        self.stage = ({w["idempotency_key"]: w for w in wires}, hashes, drop_explicit)
+
     def settle(self, outcomes: Sequence[Outcome]) -> None:
-        for outcome in outcomes:
-            if outcome.accepted or (
-                outcome.status == "rejected"
-                and outcome.error_code not in RETRYABLE_ERRORS
-                and outcome.error_code != "attribution_conflict"
-            ):
-                self.settled.add(outcome.idempotency_key)
+        self.settled.update(o.idempotency_key for o in outcomes if settles(o))
+
+
+def settles(outcome: Outcome) -> bool:
+    """Whether the outcome is final for this push: stored on the server, or refused for good."""
+    return outcome.accepted or (
+        outcome.status == "rejected"
+        and outcome.error_code not in RETRYABLE_ERRORS
+        and outcome.error_code != "attribution_conflict"
+    )
 
 
 def _queue_refused(
@@ -1206,17 +1212,36 @@ def _queue_refused(
             include_queue=include_queue,
             queue_tools=queue_tools,
         )
-    elif not progress.first_send_recorded:
-        # Refused in the middle of the first send: keep what the server took before.
-        taken = [o for o in exc.outcomes if o.accepted]
-        _record(taken, candidates, ledger, summary, hashes=built)
-        progress.settle(taken)
+    stage_wires: dict[str, dict[str, Any]] = {}
+    stage_hashes: Mapping[str, str] = {}
+    drop_explicit: bool | None = None
+    if progress.stage is not None:
+        # Refused in the middle of a send: keep what the server settled in the batches before.
+        stage_wires, stage_hashes, drop_explicit = progress.stage
+        final = [o for o in exc.outcomes if settles(o)]
+        _record(final, list(stage_wires.values()), ledger, summary, hashes=stage_hashes, drop_explicit=drop_explicit)
+        progress.settle(final)
     queued = 0
     for wire in candidates:
         key = wire["idempotency_key"]
         if key in progress.settled:
             continue
-        ledger.save_bucket(wire, built.get(key) or payload_hash(wire), STATE_PENDING, error_code=exc.code)
+        explicit: bool | None = None
+        if key in stage_wires:
+            # What the refused send carried (without agent_log, active time or explicit hints).
+            wire, explicit = stage_wires[key], drop_explicit
+            digest = stage_hashes.get(key) or payload_hash(wire)
+        else:
+            digest = built.get(key) or payload_hash(wire)
+        ledger.save_bucket(
+            wire,
+            digest,
+            STATE_PENDING,
+            error_code=exc.code,
+            drop_explicit=explicit,
+            # Nothing was posted when the key was refused before the records were selected.
+            count_attempt=progress.to_send is not None,
+        )
         queued += 1
     summary.statuses[PENDING] += queued
     summary.errors[exc.code] += queued
@@ -1270,6 +1295,7 @@ def _deliver(
             queue_tools=queue_tools,
         )
     progress.to_send = to_send
+    progress.begin(to_send, built, None)
     summary.sent = len(to_send)
     outcomes = sink.send(to_send) if to_send else []
     fallback: list[dict[str, Any]] = []
@@ -1289,7 +1315,6 @@ def _deliver(
                 kept.append(outcome)
         outcomes = kept
     conflicts = _record(outcomes, to_send, ledger, summary, hashes=built)
-    progress.first_send_recorded = True
     progress.settle(outcomes)
     if fallback and ledger is not None:
         # Send once more without the issue read from the agent's log; the ledger keeps the hash of the
@@ -1297,6 +1322,7 @@ def _deliver(
         stripped = [strip_agent_log(w) for w in fallback]
         summary.agent_log_resent = len(stripped)
         hashes = {w["idempotency_key"]: payload_hash(w) for w in fallback}
+        progress.begin(stripped, hashes, None)
         again = sink.send(stripped)
         for outcome in again:
             outcome.warnings = [*outcome.warnings, "agent_log_dropped"]
@@ -1309,6 +1335,7 @@ def _deliver(
         stripped = [strip_active_time(w) for w in untimed]
         summary.active_time_resent = len(stripped)
         hashes = {w["idempotency_key"]: payload_hash(w) for w in untimed}
+        progress.begin(stripped, hashes, None)
         again = sink.send(stripped)
         for outcome in again:
             outcome.warnings = [*outcome.warnings, "active_time_dropped"]
@@ -1318,6 +1345,7 @@ def _deliver(
         # Send once more without the explicit hints the stored entry contradicts.
         stripped = [strip_explicit(w) for w in conflicts]
         summary.conflicts_resent = len(stripped)
+        progress.begin(stripped, {}, True)
         again = sink.send(stripped)
         for wire, outcome in zip(stripped, again, strict=False):
             outcome.warnings = [*outcome.warnings, "attribution_conflict"]

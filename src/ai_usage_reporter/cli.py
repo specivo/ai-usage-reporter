@@ -295,6 +295,7 @@ def cmd_push(args: argparse.Namespace) -> int:
         except KeyRefusedError as exc:
             state.finish_run(run, {"error": str(exc), "error_code": exc.code, "queued": exc.queued})
             state.commit()
+            _warn_long_queue(*state.queue_size(), sys.stderr)
             raise CliError(_refused_text(exc)) from None
         except SinkError as exc:
             state.finish_run(run, {"error": str(exc)})
@@ -308,6 +309,7 @@ def cmd_push(args: argparse.Namespace) -> int:
             refused.queued = state.queue_size()[0]
             state.finish_run(run, {"error": str(refused), "error_code": refused.code, "queued": refused.queued})
             state.commit()
+            _warn_long_queue(*state.queue_size(), sys.stderr)
             raise CliError(_refused_text(refused))
         queue = state.queue_size()
         sources = {
@@ -357,13 +359,13 @@ def cmd_push(args: argparse.Namespace) -> int:
 def _refused_text(exc: KeyRefusedError) -> str:
     """The refusal (never with the key) and what happens to the records."""
     return (
-        f"{exc}. {exc.queued} records wait in the retry queue; the first push after the key works again"
+        f"{exc}. {exc.queued} usage records wait in the retry queue; the first push after the key works again"
         " sends them (see 'ai-usage status')"
     )
 
 
 def _warn_long_queue(records: int, size: int, out: TextIO) -> None:
-    if records >= QUEUE_WARN_RECORDS:
+    if records > QUEUE_WARN_RECORDS:
         print(
             f"warning: the retry queue holds {records} records ({size / 1_048_576:.1f} MiB);"
             " see 'ai-usage status' for why they wait",
