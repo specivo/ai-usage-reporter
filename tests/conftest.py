@@ -72,9 +72,15 @@ class FakeServer:
     posts: list[list[dict[str, Any]]] = field(default_factory=list)
     headers: list[Mapping[str, str]] = field(default_factory=list)
     gets: int = 0
+    #: When set, the answer to every request (a refused key, for example); counted in ``refused``.
+    refuse: HttpResponse | None = None
+    refused: int = 0
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None) -> HttpResponse:
         self.headers.append(headers)
+        if self.refuse is not None:
+            self.refused += 1
+            return self.refuse
         if method == "GET":
             self.gets += 1
             return HttpResponse(200, {}, json.dumps(self.info).encode())

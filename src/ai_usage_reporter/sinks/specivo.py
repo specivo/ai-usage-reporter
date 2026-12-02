@@ -9,7 +9,11 @@
 - ``5xx`` and network errors: retried with backoff, then left ``pending`` for
   the next run (the retry queue).
 - ``413``: the batch is split in half.
-- ``401``/``403``, ``400``: the whole push stops with :class:`SinkError`.
+- ``401``/``403``: the server refused the API key. The push stops with
+  :class:`KeyRefusedError` (no retry within the run), which carries the outcomes of
+  the batches accepted before it; the pipeline keeps every other record in the
+  retry queue, so nothing is lost while the key is refused.
+- ``400``: the whole push stops with :class:`SinkError`.
 - Redirects are never followed: following one would send the API key to
   wherever the ``Location`` points. Any ``3xx`` stops the push with an error
   that names the target, so the configured URL can be corrected.
@@ -59,6 +63,37 @@ BACKGROUND_HEADER = "X-Agent-Background"
 
 class SinkError(RuntimeError):
     """The push cannot go on (bad key, refused contract version, malformed envelope)."""
+
+
+#: The server's error code for an agent whose person is deactivated or locked.
+ON_BEHALF_OF_INACTIVE = "on_behalf_of_inactive"
+
+
+def refusal_message(status: int, code: str) -> str:
+    """What to tell the person when the server refuses the key; never contains the key."""
+    head = f"the server refused the API key ({status} {code})"
+    if code == ON_BEHALF_OF_INACTIVE:
+        return (
+            f"{head}: the person this agent works for is deactivated or locked. An administrator must reassign"
+            " the agent to an active person (or clear its works-for), or store another key with 'ai-usage init'"
+        )
+    return (
+        f"{head}: the key is unknown, revoked or expired, or its account may not report usage."
+        " Store a working key with 'ai-usage init' (or set SPECIVO_API_KEY)"
+    )
+
+
+class KeyRefusedError(SinkError):
+    """The server answered ``401``/``403``: the key is refused. Records are kept for a later push."""
+
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(refusal_message(status, code))
+        self.status = status
+        self.code = code
+        #: Outcomes of the batches the server answered before it refused the key.
+        self.outcomes: list[Outcome] = []
+        #: Records waiting in the retry queue after the refusal (set by the pipeline).
+        self.queued = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +247,8 @@ class SpecivoSink:
         self._activity_info: ActivityInfo | None = None
         self._activity_asked = False
         self.batches_sent = 0
+        #: Set once the server refused the key: no further request is made in this run.
+        self.refused: KeyRefusedError | None = None
 
     def __repr__(self) -> str:
         return f"SpecivoSink(url={self.url!r})"
@@ -228,9 +265,18 @@ class SpecivoSink:
             headers["Content-Type"] = "application/json"
         return headers
 
+    def _refused_by(self, response: HttpResponse) -> KeyRefusedError:
+        self.refused = KeyRefusedError(response.status, _error_code(response.body))
+        return self.refused
+
+    def _check_not_refused(self) -> None:
+        if self.refused is not None:
+            raise KeyRefusedError(self.refused.status, self.refused.code)
+
     def info(self) -> ServerInfo:
         if self._info is not None:
             return self._info
+        self._check_not_refused()
         try:
             response = self.transport("GET", self.url, self._headers(False), None)
         except (OSError, urllib.error.URLError) as exc:
@@ -238,7 +284,7 @@ class SpecivoSink:
         if 300 <= response.status < 400:
             raise redirect_error(response)
         if response.status in (401, 403):
-            raise SinkError(f"the server refused the API key ({response.status} {_error_code(response.body)})")
+            raise self._refused_by(response)
         if response.status == 404:
             raise SinkError("the server has no AI usage ingest endpoint (Specivo 0.13.0 or later is needed)")
         if response.status != 200:
@@ -280,6 +326,7 @@ class SpecivoSink:
         """What the activity endpoint accepts; ``None`` when the server takes no work activity (404)."""
         if self._activity_asked:
             return self._activity_info
+        self._check_not_refused()
         try:
             response = self.transport("GET", self.activity_url, self._headers(False), None)
         except (OSError, urllib.error.URLError) as exc:
@@ -287,7 +334,7 @@ class SpecivoSink:
         if 300 <= response.status < 400:
             raise redirect_error(response)
         if response.status in (401, 403):
-            raise SinkError(f"the server refused the API key ({response.status} {_error_code(response.body)})")
+            raise self._refused_by(response)
         if response.status == 404:
             self._activity_asked = True
             return None
@@ -368,7 +415,13 @@ class SpecivoSink:
             if stop:
                 outcomes.extend(Outcome(r["idempotency_key"], PENDING, "not_sent") for r in batch)
                 continue
-            result = self._post(batch, url, schema)
+            try:
+                self._check_not_refused()
+                result = self._post(batch, url, schema)
+            except KeyRefusedError as exc:
+                # What the server took before it refused the key; the caller keeps the rest for later.
+                exc.outcomes = outcomes
+                raise
             if isinstance(result, list):
                 outcomes.extend(result)
                 continue
@@ -411,7 +464,7 @@ class SpecivoSink:
             if 300 <= response.status < 400:
                 raise redirect_error(response)
             if response.status in (401, 403):
-                raise SinkError(f"the server refused the API key ({response.status} {_error_code(response.body)})")
+                raise self._refused_by(response)
             if 400 <= response.status < 500:
                 raise SinkError(f"the server refused the batch ({response.status} {_error_code(response.body)})")
             server_errors += 1  # 5xx or no answer at all
