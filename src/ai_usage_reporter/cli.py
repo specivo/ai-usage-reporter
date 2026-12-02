@@ -51,6 +51,7 @@ from ai_usage_reporter.hooks.runner import run_hook, run_hook_push
 from ai_usage_reporter.importers.ccusage import CcusageFormatError, import_report
 from ai_usage_reporter.pipeline import (
     MEASURED_DAYS,
+    QUEUE_WARN_RECORDS,
     ActivityDelivery,
     Collected,
     DeliverySummary,
@@ -71,7 +72,7 @@ from ai_usage_reporter.pipeline import (
 from ai_usage_reporter.schedule import KINDS, ScheduleContext, ScheduleError, default_kind
 from ai_usage_reporter.sinks import Sink, SinkContext, make_batch, plugin_sinks
 from ai_usage_reporter.sinks.json_sink import JsonSink
-from ai_usage_reporter.sinks.specivo import SinkError, SpecivoSink
+from ai_usage_reporter.sinks.specivo import KeyRefusedError, SinkError, SpecivoSink
 from ai_usage_reporter.state import CONFLICT, PENDING, REJECTED, STATE_FILE, State
 from ai_usage_reporter.time_report import GROUPINGS, render_table, summarise, to_json
 
@@ -291,12 +292,26 @@ def cmd_push(args: argparse.Namespace) -> int:
                 include_queue=selection.session is None,
                 queue_tools=selection.sources,
             )
+        except KeyRefusedError as exc:
+            state.finish_run(run, {"error": str(exc), "error_code": exc.code, "queued": exc.queued})
+            state.commit()
+            _warn_long_queue(*state.queue_size(), sys.stderr)
+            raise CliError(_refused_text(exc)) from None
         except SinkError as exc:
             state.finish_run(run, {"error": str(exc)})
             state.commit()
             raise CliError(str(exc)) from None
         # After the usage, so every anchor exists; never fails the push.
         activity = deliver_activity(collected.activity, sink, state, retry_rejected=args.retry_rejected)
+        refused = getattr(sink, "refused", None)
+        if isinstance(refused, KeyRefusedError):
+            # Only the work activity was left to send when the server refused the key.
+            refused.queued = state.queue_size()[0]
+            state.finish_run(run, {"error": str(refused), "error_code": refused.code, "queued": refused.queued})
+            state.commit()
+            _warn_long_queue(*state.queue_size(), sys.stderr)
+            raise CliError(_refused_text(refused))
+        queue = state.queue_size()
         sources = {
             name: {"schema_errors": report.schema_errors, "notes": report.notes}
             for name, report in collected.reports.items()
@@ -337,7 +352,25 @@ def cmd_push(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     _print_activity_delivery(activity)
+    _warn_long_queue(*queue, sys.stderr)
     return 1 if summary.statuses.get("pending") else 0
+
+
+def _refused_text(exc: KeyRefusedError) -> str:
+    """The refusal (never with the key) and what happens to the records."""
+    return (
+        f"{exc}. {exc.queued} usage records wait in the retry queue; the first push after the key works again"
+        " sends them (see 'ai-usage status')"
+    )
+
+
+def _warn_long_queue(records: int, size: int, out: TextIO) -> None:
+    if records > QUEUE_WARN_RECORDS:
+        print(
+            f"warning: the retry queue holds {records} records ({size / 1_048_576:.1f} MiB);"
+            " see 'ai-usage status' for why they wait",
+            file=out,
+        )
 
 
 def _print_activity_delivery(activity: ActivityDelivery) -> None:
@@ -581,6 +614,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         counts = state.status_counts()
         print("buckets: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"))
         _print_problem_buckets(state, sys.stdout)
+        _warn_long_queue(*state.queue_size(), sys.stdout)
     return 0
 
 
@@ -770,6 +804,10 @@ def cmd_import_ccusage(args: argparse.Namespace) -> int:
                 delivered = deliver(
                     result.records, sink, state, retry_rejected=args.retry_rejected, include_queue=False
                 )
+            except KeyRefusedError as exc:
+                state.finish_run(run, {"error": str(exc), "error_code": exc.code, "queued": exc.queued})
+                state.commit()
+                raise CliError(_refused_text(exc)) from None
             except SinkError as exc:
                 state.finish_run(run, {"error": str(exc)})
                 state.commit()

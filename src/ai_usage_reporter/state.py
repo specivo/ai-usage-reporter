@@ -421,6 +421,14 @@ class State:
             for row in self.db.execute("SELECT status, COUNT(*) AS n FROM buckets GROUP BY status")
         }
 
+    def queue_size(self) -> tuple[int, int]:
+        """The retry queue: how many records wait in it, and the bytes of their stored payloads."""
+        row = self.db.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(payload)), 0) AS size FROM buckets WHERE status = ?",
+            (PENDING,),
+        ).fetchone()
+        return int(row["n"]), int(row["size"])
+
     def error_counts(self) -> dict[str, int]:
         return {
             row["error_code"]: int(row["n"])

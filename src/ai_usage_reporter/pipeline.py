@@ -93,7 +93,7 @@ from ai_usage_reporter.record import (
 )
 from ai_usage_reporter.segments import segment_issues, split_markers
 from ai_usage_reporter.sinks import PENDING, Outcome, Sink
-from ai_usage_reporter.sinks.specivo import SinkError
+from ai_usage_reporter.sinks.specivo import KeyRefusedError, SinkError
 from ai_usage_reporter.state import CONFLICT, REJECTED, SENT, FileIdentity, State
 from ai_usage_reporter.state import PENDING as STATE_PENDING
 from ai_usage_reporter.work_activity import GroupWork, ToolRun, summarise, summarise_names, work_by_thread
@@ -102,6 +102,9 @@ from ai_usage_reporter.work_activity import GroupWork, ToolRun, summarise, summa
 DEFAULT_MAX_AGE_DAYS = 400
 #: Error codes that mean "try again later" rather than "this record is wrong".
 RETRYABLE_ERRORS = frozenset({"internal_error"})
+#: A retry queue this long gets a warning on every push and in ``ai-usage status`` (it is never cut: cutting
+#: it would lose usage). Every bucket is one row, replaced in place, so only new usage makes it grow.
+QUEUE_WARN_RECORDS = 5000
 EXPLICIT_HINTS = ("issue_ref", "issue_ref_source", "project_key")
 #: Rejections of a record carrying an agent_log issue after which it is sent again without that issue.
 #: A server that knows agent_log drops an unusable one with a warning instead; these come from older ones.
@@ -1111,8 +1114,153 @@ def deliver(
     include_queue: bool = True,
     queue_tools: Sequence[str] = (),
 ) -> DeliverySummary:
+    """Send the new or changed records and the retry queue, and record every outcome in the ledger.
+
+    When the server refuses the key (``401``/``403``), every record of the push it did not settle stays
+    in the retry queue as pending, with the server's error code, and :class:`KeyRefusedError` is raised
+    again with ``queued`` set: nothing is lost while the key is refused, however long the tool keeps its logs.
+    """
     summary = DeliverySummary(records=len(records))
+    ledger = state if (state is not None and sink.records_state) else None
+    progress = _Progress()
+    try:
+        return _deliver(
+            records,
+            sink,
+            state,
+            ledger,
+            summary,
+            progress,
+            retry_rejected=retry_rejected,
+            include_queue=include_queue,
+            queue_tools=queue_tools,
+        )
+    except KeyRefusedError as exc:
+        if ledger is not None:
+            _queue_refused(
+                exc,
+                ledger,
+                summary,
+                progress,
+                retry_rejected=retry_rejected,
+                include_queue=include_queue,
+                queue_tools=queue_tools,
+            )
+            ledger.commit()
+            exc.queued = ledger.queue_size()[0]
+        raise
+
+
+@dataclass(slots=True)
+class _Progress:
+    """How far a push got, so that a refused key leaves every record it did not settle in the queue."""
+
+    #: The records as built (before the server's answers changed them).
+    wires: list[dict[str, Any]] = field(default_factory=list)
+    #: The records selected to send; ``None`` while not selected yet.
+    to_send: list[dict[str, Any]] | None = None
+    #: The hash of each record as built, when what is sent is a reduced copy.
+    built: dict[str, str] = field(default_factory=dict)
+    #: The send in progress: the records it sends by key, the hashes to store for them, and drop_explicit.
+    stage: tuple[dict[str, dict[str, Any]], Mapping[str, str], bool | None] | None = None
+    #: Keys stored on the server or refused for good in this push.
+    settled: set[str] = field(default_factory=set)
+
+    def begin(self, wires: Sequence[dict[str, Any]], hashes: Mapping[str, str], drop_explicit: bool | None) -> None:
+        self.stage = ({w["idempotency_key"]: w for w in wires}, hashes, drop_explicit)
+
+    def settle(self, outcomes: Sequence[Outcome]) -> None:
+        self.settled.update(o.idempotency_key for o in outcomes if settles(o))
+
+
+def settles(outcome: Outcome) -> bool:
+    """Whether the outcome is final for this push: stored on the server, or refused for good."""
+    return outcome.accepted or (
+        outcome.status == "rejected"
+        and outcome.error_code not in RETRYABLE_ERRORS
+        and outcome.error_code != "attribution_conflict"
+    )
+
+
+def _queue_refused(
+    exc: KeyRefusedError,
+    ledger: State,
+    summary: DeliverySummary,
+    progress: _Progress,
+    *,
+    retry_rejected: bool,
+    include_queue: bool,
+    queue_tools: Sequence[str],
+) -> None:
+    """Keep every record of the push the server did not settle as pending, with the refusal's code.
+
+    The queued records of the push take the code too, so ``ai-usage status`` shows why they wait.
+
+    The records go out from their stored payload on the first push after the key works again, even when
+    the tool's logs are gone by then; the idempotency key keeps that delivery to one entry per bucket.
+    """
+    candidates = progress.to_send
+    built = progress.built
+    if candidates is None:
+        # Refused before the records were selected (the server info): select them now, offline.
+        candidates = select_to_send(
+            gate_like_last_push(progress.wires, ledger),
+            ledger,
+            DeliverySummary(),
+            built=built,
+            retry_rejected=retry_rejected,
+            include_queue=include_queue,
+            queue_tools=queue_tools,
+        )
+    stage_wires: dict[str, dict[str, Any]] = {}
+    stage_hashes: Mapping[str, str] = {}
+    drop_explicit: bool | None = None
+    if progress.stage is not None:
+        # Refused in the middle of a send: keep what the server settled in the batches before.
+        stage_wires, stage_hashes, drop_explicit = progress.stage
+        final = [o for o in exc.outcomes if settles(o)]
+        _record(final, list(stage_wires.values()), ledger, summary, hashes=stage_hashes, drop_explicit=drop_explicit)
+        progress.settle(final)
+    queued = 0
+    for wire in candidates:
+        key = wire["idempotency_key"]
+        if key in progress.settled:
+            continue
+        explicit: bool | None = None
+        if key in stage_wires:
+            # What the refused send carried (without agent_log, active time or explicit hints).
+            wire, explicit = stage_wires[key], drop_explicit
+            digest = stage_hashes.get(key) or payload_hash(wire)
+        else:
+            digest = built.get(key) or payload_hash(wire)
+        ledger.save_bucket(
+            wire,
+            digest,
+            STATE_PENDING,
+            error_code=exc.code,
+            drop_explicit=explicit,
+            # Nothing was posted when the key was refused before the records were selected.
+            count_attempt=progress.to_send is not None,
+        )
+        queued += 1
+    summary.statuses[PENDING] += queued
+    summary.errors[exc.code] += queued
+
+
+def _deliver(
+    records: Sequence[ContractRecord],
+    sink: Sink,
+    state: State | None,
+    ledger: State | None,
+    summary: DeliverySummary,
+    progress: _Progress,
+    *,
+    retry_rejected: bool,
+    include_queue: bool,
+    queue_tools: Sequence[str],
+) -> DeliverySummary:
     wires = [r.to_wire() for r in records]
+    progress.wires = wires
     accepted = getattr(sink, "accepted_optional_fields", None)
     if callable(accepted) and any(name in w for w in wires for name in OPTIONAL_FIELDS):
         # Before hashing: a bucket sent without them goes again once the server lists them.
@@ -1121,15 +1269,16 @@ def deliver(
         if state is not None and sink.records_state:
             # So that show-payload and push --dry-run, which stay offline, gate the same way.
             state.set_meta(ACCEPTED_FIELDS_META, json.dumps(sorted(fields)))
-    ledger = state if (state is not None and sink.records_state) else None
+        progress.wires = wires
     now = datetime.now(UTC)
     #: The hash of each record as built, when what is sent differs from it.
-    built: dict[str, str] = {}
+    built: dict[str, str] = progress.built
     if ledger is not None and any(has_agent_log_issue(w) for w in wires) and _agent_log_unsupported(sink, ledger, now):
         # The server does not take agent_log issues: the records go without them.
         summary.agent_log_left_out = sum(1 for w in wires if has_agent_log_issue(w))
-        built = {w["idempotency_key"]: payload_hash(w) for w in wires if has_agent_log_issue(w)}
+        built.update({w["idempotency_key"]: payload_hash(w) for w in wires if has_agent_log_issue(w)})
         wires = [strip_agent_log(w) for w in wires]
+        progress.wires = wires
     if ledger is None:
         to_send = wires
     else:
@@ -1145,6 +1294,8 @@ def deliver(
             include_queue=include_queue,
             queue_tools=queue_tools,
         )
+    progress.to_send = to_send
+    progress.begin(to_send, built, None)
     summary.sent = len(to_send)
     outcomes = sink.send(to_send) if to_send else []
     fallback: list[dict[str, Any]] = []
@@ -1164,16 +1315,19 @@ def deliver(
                 kept.append(outcome)
         outcomes = kept
     conflicts = _record(outcomes, to_send, ledger, summary, hashes=built)
+    progress.settle(outcomes)
     if fallback and ledger is not None:
         # Send once more without the issue read from the agent's log; the ledger keeps the hash of the
         # record as built, so an unchanged bucket is not sent twice on the next push.
         stripped = [strip_agent_log(w) for w in fallback]
         summary.agent_log_resent = len(stripped)
         hashes = {w["idempotency_key"]: payload_hash(w) for w in fallback}
+        progress.begin(stripped, hashes, None)
         again = sink.send(stripped)
         for outcome in again:
             outcome.warnings = [*outcome.warnings, "agent_log_dropped"]
         conflicts.extend(_record(again, stripped, ledger, summary, hashes=hashes))
+        progress.settle(again)
     if untimed and ledger is not None:
         # The server refused the measured time (a clock ahead of the server's, a stricter rule): the tokens
         # still go, without the three fields. The ledger keeps the hash of the record as built, so the bucket
@@ -1181,14 +1335,17 @@ def deliver(
         stripped = [strip_active_time(w) for w in untimed]
         summary.active_time_resent = len(stripped)
         hashes = {w["idempotency_key"]: payload_hash(w) for w in untimed}
+        progress.begin(stripped, hashes, None)
         again = sink.send(stripped)
         for outcome in again:
             outcome.warnings = [*outcome.warnings, "active_time_dropped"]
         conflicts.extend(_record(again, stripped, ledger, summary, hashes=hashes))
+        progress.settle(again)
     if conflicts and ledger is not None:
         # Send once more without the explicit hints the stored entry contradicts.
         stripped = [strip_explicit(w) for w in conflicts]
         summary.conflicts_resent = len(stripped)
+        progress.begin(stripped, {}, True)
         again = sink.send(stripped)
         for wire, outcome in zip(stripped, again, strict=False):
             outcome.warnings = [*outcome.warnings, "attribution_conflict"]
@@ -1204,6 +1361,7 @@ def deliver(
                 summary.errors[outcome.error_code] += 1
                 continue
             _record([outcome], [wire], ledger, summary, drop_explicit=True)
+            progress.settle([outcome])
     if ledger is not None:
         ledger.commit()
     return summary
