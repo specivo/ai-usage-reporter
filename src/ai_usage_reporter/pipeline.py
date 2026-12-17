@@ -1420,6 +1420,9 @@ def _record(
 
 #: Activity errors after which the record is sent again on a later push.
 ACTIVITY_RETRY_ERRORS = frozenset({"usage_not_found", "internal_error"})
+#: Refusals that settle a record: the server no longer keeps work activity of that day, so sending it again
+#: never helps. The record is stored as sent and counted as a warning, not an error.
+ACTIVITY_SETTLED_ERRORS = frozenset({"expired"})
 #: State meta key: whether the server took work activity at the last push (so previews show what a push sends).
 ACTIVITY_SUPPORTED_META = "activity_supported"
 
@@ -1645,13 +1648,16 @@ def deliver_activity(
         summary.statuses[outcome.status] += 1
         for code in outcome.warnings:
             summary.warnings[code] += 1
-        if outcome.error_code and not outcome.accepted:
+        settled = not outcome.accepted and outcome.error_code in ACTIVITY_SETTLED_ERRORS
+        if settled and outcome.error_code:
+            summary.warnings[outcome.error_code] += 1
+        elif outcome.error_code and not outcome.accepted:
             summary.errors[outcome.error_code] += 1
         wire = by_key.get(outcome.idempotency_key)
         if ledger is None or wire is None:
             continue
         digest = built.get(outcome.idempotency_key) or payload_hash(wire)
-        if outcome.accepted:
+        if outcome.accepted or settled:
             ledger.save_activity(wire, digest, SENT)
         elif outcome.status == PENDING or outcome.error_code in ACTIVITY_RETRY_ERRORS:
             ledger.save_activity(wire, digest, STATE_PENDING, error_code=outcome.error_code)
