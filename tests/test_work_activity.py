@@ -623,6 +623,16 @@ def test_retries_usage_not_found_and_internal_error_but_not_invalid_records(tmp_
         assert state.activity_status_counts() == {"sent": 2, "rejected": 1}
 
 
+def test_an_expired_activity_is_settled_and_not_sent_again(tmp_path: Path) -> None:
+    home = fx.build_claude(tmp_path / "home")
+    server = Server(decide=lambda i, r: rejected(i, r, "expired", "usage_date"))
+    with State.in_memory() as state:
+        summary = _pushed(home, server, state)
+        assert summary.warnings["expired"] == 3 and not summary.errors
+        again = _pushed(home, server, state)
+        assert again.sent == 0 and len(server.activity_posts) == 1
+
+
 def test_a_malformed_activity_answer_never_fails_the_push(tmp_path: Path) -> None:
     server = Server(activity_info={**ACTIVITY_INFO, "max_records": "many"})
     with State.in_memory() as state:

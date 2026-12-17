@@ -104,7 +104,7 @@ Required: `idempotency_key`, `usage_key`, `tool`, `session_id`, `usage_date`, `l
 | `usage_key` | any | The `idempotency_key` of a usage record of the same tool, session and day (and issue segment), sent before by the same account for the same target user: the one with the earliest request. See [anchors](#groups-anchors-and-upserts). |
 | `tool` | any | Tool slug (`claude-code`, `codex`); must be the anchor entry's tool. |
 | `session_id` | any | Opaque session id, 1 to 200 characters; must be the anchor entry's `session_id`. |
-| `usage_date` | any | The UTC day, `YYYY-MM-DD`; must be the anchor entry's day. Not in the future, at most 400 days old. |
+| `usage_date` | any | The UTC day, `YYYY-MM-DD`; must be the anchor entry's day. Not in the future, at most `max_age_days` old (400, or the server's shorter [retention](#groups-anchors-and-upserts)). |
 | `level` | any | `counts`, `names` or `commits`: the level the record was built at. See [Privacy levels](#privacy-levels). |
 | `activity_version` | any | Version of the summary definition; `1`. Stored, never interpreted. |
 | `thread` | counts | Opaque id of the thread: a hash in hex or base64url, 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`, never a name or path; `null` for a session's only thread. |
@@ -175,6 +175,13 @@ the activity with it, and deleting the entry deletes its activity. The anchor mu
 
 The reporting account needs what it would need to report the anchor entry's usage now: **Log AI
 usage** in the anchor entry's project (unassigned entries: one's own only).
+
+**Retention.** A server may keep work activity for fewer days than `max_age_days` allows
+(`AGENT_ACTIVITY_RETENTION_DAYS`, 400 by default, counted back from today in UTC) and deletes older
+rows. `GET` then reports the shorter period as `max_age_days`, and a record whose `usage_date` is
+before it is rejected with `expired` and not stored, so a reporter that sends old records again (a
+new machine, a lost state file) does not bring them back. Mark such a record as done; do not send
+it again. Usage records of those days are still accepted.
 
 ## Thread time, parent and usage
 
@@ -254,7 +261,8 @@ A batch whose envelope is valid always gets **HTTP 200**, even if every record w
 | `usage_not_found` | No usage entry with `usage_key` reported by this account for the target user | Yes, after pushing the usage record |
 | `key_conflict` | Another account reported the anchor entry, or this activity key, for this user | No |
 | `duplicate_key` | The batch already holds this key for this user | No |
-| `forbidden` | The account may not log this usage there; for `on_behalf_of`, any refusal (see above) | No |
+| `expired` | The record's `usage_date` is older than the server keeps work activity (`field` = `usage_date`); usage records of that day are still accepted | No |
+| `forbidden` | The account may not log this usage there (nor, for an agent working for a person, may that person, who must also see the anchor's issue); for `on_behalf_of`, any refusal (see above) | No |
 | `not_found` | The anchor entry's project cannot be reached | No |
 | `target_not_member`, `target_invalid` | The person is not an active member of the anchor's project, or not an active account | No |
 | `internal_error` | The server could not store the record (also when two pushes of the same key race) | Yes, later |
