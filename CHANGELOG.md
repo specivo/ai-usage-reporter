@@ -3,6 +3,14 @@
 Release notes of `specivo-ai-usage-reporter`. Install a release with
 `uv tool install git+https://github.com/specivo/ai-usage-reporter@vX.Y.Z` (or `pipx install`).
 
+## 0.10.2
+
+Work activity the server refuses as too old is settled, not sent again.
+
+- A work-activity record the server answers with `expired` (older than its agent activity
+  retention) is now marked as sent and counted as a warning in the push summary, instead of
+  being retried on every push.
+
 ## 0.10.1
 
 Records are kept when the server refuses the API key.
